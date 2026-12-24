@@ -5,7 +5,6 @@ import { createFlightsHandler, readConfig } from './flightsApi.ts'
 const PORT = Number(process.env.PORT) || 10000
 const HOST = '0.0.0.0'
 
-// Set this in Render to your Vercel frontend URL.
 const allowedOrigins = new Set(
   (process.env.ATLAS_FRONTEND_ORIGIN ?? '')
     .split(',')
@@ -32,6 +31,7 @@ function setCors(req: IncomingMessage, res: ServerResponse) {
 function sendJson(res: ServerResponse, status: number, body: unknown) {
   res.statusCode = status
   res.setHeader('Content-Type', 'application/json; charset=utf-8')
+  res.setHeader('Cache-Control', 'no-store')
   res.end(JSON.stringify(body))
 }
 
@@ -53,6 +53,37 @@ const server = createServer((req, res) => {
     })
   }
 
+  // Temporary OpenSky connectivity diagnostic.
+  if (req.method === 'GET' && parsed.pathname === '/diagnostics/opensky') {
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 10000)
+
+    void fetch('https://auth.opensky-network.org', {
+      method: 'GET',
+      signal: controller.signal,
+    })
+      .then((response) => {
+        sendJson(res, 200, {
+          reachable: true,
+          httpStatus: response.status,
+          message: 'OpenSky authentication host is reachable.',
+        })
+      })
+      .catch((error: unknown) => {
+        const err = error as Error & { cause?: unknown }
+
+        sendJson(res, 200, {
+          reachable: false,
+          error: err.name,
+          message: err.message,
+          cause: String(err.cause ?? 'No additional details'),
+        })
+      })
+      .finally(() => clearTimeout(timeout))
+
+    return
+  }
+
   if (!parsed.pathname.startsWith('/api/flights/')) {
     return sendJson(res, 404, {
       error: {
@@ -62,7 +93,6 @@ const server = createServer((req, res) => {
     })
   }
 
-  // Convert /api/flights/world into /world for the existing handler.
   const pathname = parsed.pathname.replace(/^\/api\/flights/, '') || '/'
   req.url = pathname + parsed.search
 
