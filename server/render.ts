@@ -58,7 +58,7 @@ const server = createServer((req, res) => {
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 10000)
 
-    void fetch('https://auth.opensky-network.org', {
+    void fetch('https://auth.opensky-network.org/api/states/all', {
       method: 'GET',
       signal: controller.signal,
     })
