@@ -1,0 +1,136 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import * as maplibregl from 'maplibre-gl'
+import { setWorkerUrl } from 'maplibre-gl'
+import maplibreWorker from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
+import { GLOBE_DEFAULTS, GLOBE_STYLE } from '../config/mapConfig'
+import { addLiveFlights } from '../flights'
+
+export interface GlobeView {
+  lng: number
+  lat: number
+  zoom: number
+  bearing: number
+}
+
+const ROTATE_DEG_PER_SEC = 4
+
+/** Owns the MapLibre globe instance, idle auto-rotation and view state. */
+export function useGlobe() {
+  const containerRef = useRef<HTMLDivElement>(null)
+  const mapRef = useRef<maplibregl.Map | null>(null)
+  const rotatingRef = useRef(true)
+  const viewRef = useRef({ lng: GLOBE_DEFAULTS.center[0], lat: GLOBE_DEFAULTS.center[1] })
+
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [error, setError] = useState('')
+  const [rotating, setRotatingState] = useState(true)
+  const [view, setView] = useState<GlobeView>({
+    lng: GLOBE_DEFAULTS.center[0],
+    lat: GLOBE_DEFAULTS.center[1],
+    zoom: GLOBE_DEFAULTS.zoom,
+    bearing: 0,
+  })
+
+  const setRotating = useCallback((on: boolean) => {
+    rotatingRef.current = on
+    setRotatingState(on)
+  }, [])
+
+  useEffect(() => {
+    if (!containerRef.current) return
+    let disposed = false
+    let raf = 0
+    let last = performance.now()
+    
+    setWorkerUrl(maplibreWorker)
+
+    const map = new maplibregl.Map({
+      container: containerRef.current,
+      style: GLOBE_STYLE,
+      center: GLOBE_DEFAULTS.center,
+      zoom: GLOBE_DEFAULTS.zoom,
+      minZoom: GLOBE_DEFAULTS.minZoom,
+      maxZoom: GLOBE_DEFAULTS.maxZoom,
+      attributionControl: { compact: true },
+      pitchWithRotate: false,
+      dragRotate: true,
+    })
+    mapRef.current = map
+
+    // Live flights (ADSB.lol via /api/flights)
+    let removeFlights: (() => void) | undefined
+    map.on('load', () => {
+      if (disposed) return
+      removeFlights = addLiveFlights(map)
+    })
+
+    map.on('style.load', () => {
+      if (disposed) return
+      setStatus('ready')
+      setError('')
+    })
+    map.on('error', (e) => {
+      if (disposed) return
+      console.error('[ATLAS] map error:', e.error)
+      // Tile failures (sourceId set) are non-fatal; only style/worker errors block the globe.
+      if (!(e as { sourceId?: string }).sourceId && !map.isStyleLoaded()) {
+        setStatus('error')
+        setError(e.error?.message ?? 'unknown error')
+      }
+    })
+    map.on('move', () => {
+      if (disposed) return
+      const c = map.getCenter()
+      viewRef.current.lng = c.lng
+      viewRef.current.lat = c.lat
+      setView({ lng: c.lng, lat: c.lat, zoom: map.getZoom(), bearing: map.getBearing() })
+    })
+
+    // Any direct interaction stops the idle spin.
+    const stop = () => setRotating(false)
+    map.on('mousedown', stop)
+    map.on('touchstart', stop)
+    map.on('wheel', stop)
+
+    const tick = (now: number) => {
+      const dt = (now - last) / 1000
+      last = now
+      // Spin only while the whole globe is in view, and never during a user gesture.
+      if (rotatingRef.current && map.getZoom() < 4 && !map.isMoving()) {
+        const c = map.getCenter()
+        map.jumpTo({ center: [c.lng + ROTATE_DEG_PER_SEC * dt, c.lat] })
+      }
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+
+    return () => {
+      disposed = true
+      cancelAnimationFrame(raf)
+      removeFlights?.()
+      map.remove()
+      mapRef.current = null
+    }
+  }, [setRotating])
+
+  const home = useCallback(() => {
+    mapRef.current?.flyTo({
+      center: GLOBE_DEFAULTS.center,
+      zoom: GLOBE_DEFAULTS.zoom,
+      bearing: 0,
+      pitch: 0,
+      duration: 1600,
+    })
+  }, [])
+
+  return {
+    containerRef,
+    viewRef,
+    status,
+    error,
+    view,
+    rotating,
+    setRotating,
+    home,
+  }
+}

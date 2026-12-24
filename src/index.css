@@ -1,0 +1,30 @@
+@import "tailwindcss";
+@import "maplibre-gl/dist/maplibre-gl.css";
+
+@theme {
+  --color-void: #070b14;
+  --color-navy-950: #0a101c;
+  --color-navy-900: #0d1524;
+  --color-navy-800: #121c2f;
+  --color-line: #1c2740;
+  --color-ink: #c9d4e8;
+  --color-ink-dim: #7283a1;
+  --color-accent: #22d3ee;
+  --color-accent-blue: #3b82f6;
+
+  --font-sans: "Inter", ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "JetBrains Mono", Consolas, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--color-void);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
