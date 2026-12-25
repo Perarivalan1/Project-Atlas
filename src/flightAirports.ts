@@ -50,18 +50,6 @@ const LABEL_MIN_ZOOM = [7, 8, 9.5]
 
 const MAX_LABELS = 70
 
-// No maplibregl type reference needed.
-const ICON_SIZE = [
-  'interpolate',
-  ['linear'],
-  ['zoom'],
-    2, 0.06,
-  5, 0.09,
-  8, 0.13,
-  11, 0.17,
-  14, 0.22,
-] as const
-
 let filePromise: Promise<AirportFile | null> | undefined
 let iconPromise: Promise<ImageData | null> | undefined
 
@@ -481,13 +469,13 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
       if (!map.hasImage(ICON)) {
         if (customIcon) {
           map.addImage(ICON, customIcon, {
-            pixelRatio: 2.5,
+            pixelRatio: 2.25,
           })
 
           console.info('[ATLAS] Custom airport icon registered.')
         } else {
           map.addImage(ICON, airportIcon(), {
-            pixelRatio: 2.5,
+            pixelRatio: 2.25,
             sdf: true,
           })
 
