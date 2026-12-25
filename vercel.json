@@ -1,3 +1,10 @@
+
 {
-  "$schema": "https://openapi.vercel.sh/vercel.json"
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/api/flights/:path*",
+      "destination": "https://project-atlas-9dms.onrender.com/api/flights/:path*"
+    }
+  ]
 }

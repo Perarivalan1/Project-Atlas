@@ -1,6 +1,6 @@
 // Flight-data service for ATLAS. Runs inside the Vite dev/preview server.
 //
-// Sources (all free, no accounts or keys):
+// Sources (free/community data; adsb.lol API key is optional but recommended):
 //   - adsb.lol: live aircraft positions (/world). It has no worldwide call, so /world answers with
 //     the area around the map centre: a circle plus a ring of six overlapping 250 nm circles.
 //   - adsbdb.com: aircraft registration, type, owner and photo; route and airline for a callsign (/route)
@@ -14,6 +14,7 @@ import type { Plugin } from 'vite'
 
 export interface FlightsConfig {
   adsbLolUrl: string
+  adsbLolApiKey?: string
   adsbdbUrl: string
   commonsUrl: string
   traceUrl: string
@@ -124,11 +125,12 @@ export function readConfig(env: Record<string, string | undefined>, _cwd: string
   const url = (v: string | undefined, fallback: string) => (v?.trim() || fallback).replace(/\/+$/, '')
   return {
     adsbLolUrl: url(env.ADSBLOL_URL, 'https://api.adsb.lol/v2'),
+    adsbLolApiKey: env.ADSBLOL_API_KEY?.trim() || undefined,
     adsbdbUrl: url(env.ADSBDB_URL, 'https://api.adsbdb.com/v0'),
     commonsUrl: url(env.COMMONS_API_URL, 'https://commons.wikimedia.org/w/api.php'),
     traceUrl: url(env.ADSBLOL_TRACE_URL, 'https://adsb.lol/data/traces'),
-    // One refresh is 7 small requests to adsb.lol, shared by everyone looking at the same area.
-    pollMs: Math.max(10, num(env.FLIGHTS_POLL_SECONDS, 30)) * 1000,
+    // Keep the browser and shared snapshot cache on a 60-second refresh by default.
+    pollMs: Math.max(10, num(env.FLIGHTS_POLL_SECONDS, 60)) * 1000,
   }
 }
 
@@ -338,7 +340,14 @@ export function createFlightsHandler(cfg: FlightsConfig) {
 
   async function rawJson(target: string): Promise<{ status: number; body?: unknown; error?: string }> {
     try {
-      const r = await fetch(target, { headers: { accept: 'application/json', 'user-agent': USER_AGENT }, signal: AbortSignal.timeout(12_000) })
+      const r = await fetch(target, {
+        headers: {
+          accept: 'application/json',
+          'user-agent': USER_AGENT,
+          ...(cfg.adsbLolApiKey ? { 'x-api-key': cfg.adsbLolApiKey } : {}),
+        },
+        signal: AbortSignal.timeout(12_000),
+      })
       if (!r.ok) {
         await r.body?.cancel()
         return { status: r.status }
@@ -403,14 +412,26 @@ export function createFlightsHandler(cfg: FlightsConfig) {
   async function lolPoint(target: string): Promise<unknown> {
     let res: Response
     try {
-      res = await fetch(target, { headers: { accept: 'application/json', 'user-agent': USER_AGENT }, signal: AbortSignal.timeout(10_000) })
+      res = await fetch(target, {
+        headers: {
+          accept: 'application/json',
+          'user-agent': USER_AGENT,
+          ...(cfg.adsbLolApiKey ? { 'x-api-key': cfg.adsbLolApiKey } : {}),
+        },
+        signal: AbortSignal.timeout(10_000),
+      })
     } catch (e) {
       const timedOut = e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
       throw new FlightsError({ kind: timedOut ? 'timeout' : 'network', message: timedOut ? 'adsb.lol timed out' : 'Could not reach adsb.lol' })
     }
     if (res.status === 429) {
       await res.body?.cancel()
-      throw new FlightsError({ kind: 'rate_limited', message: 'adsb.lol rate limit reached', retryAfter: Math.min(parseRetryAfter(res) ?? 30, 120) })
+      throw new FlightsError({
+        kind: 'rate_limited',
+        message: 'adsb.lol rate limit reached',
+        // Respect the provider's reset time instead of retrying while the quota is still blocked.
+        retryAfter: Math.min(parseRetryAfter(res) ?? 60, 24 * 60 * 60),
+      })
     }
     if (!res.ok) {
       await res.body?.cancel()
@@ -692,6 +713,7 @@ export function createFlightsHandler(cfg: FlightsConfig) {
         return json(res, 200, {
           provider: 'adsb.lol',
           pollMs: cfg.pollMs,
+          apiKeyConfigured: Boolean(cfg.adsbLolApiKey),
           blockedForSeconds: lol.blockedUntil > now ? Math.ceil((lol.blockedUntil - now) / 1000) : 0,
           lastOkAt: lastOkAt || null,
           lastError,
