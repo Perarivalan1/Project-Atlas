@@ -28,7 +28,7 @@ export interface DetailData {
   title: string
   subtitle?: string
   /** photos of this exact aircraft or, last, of its type; tried in order */
-  photos: Array<{ url: string; label?: string }>
+  photos: Array<{ url: string; label?: string; credit?: string }>
   /** SVG path (64x64 box) of the aircraft silhouette shown when there is no photo */
   silhouette: string
   route?: DetailRoute
@@ -165,6 +165,11 @@ export function createDetailPanel(container: HTMLElement, onClose: () => void, o
   routeBox.append(row, names, remaining, missing)
 
   // photo candidates, tried in order
+  let footBase = ''
+  const showFooter = () => {
+    const credit = img.classList.contains('on') ? photos[index]?.credit : undefined
+    foot.textContent = credit ? `${footBase} · Photo: ${credit}` : footBase
+  }
   let photos: DetailData['photos'] = []
   let photoKey = '\0'
   let index = 0
@@ -178,6 +183,7 @@ export function createDetailPanel(container: HTMLElement, onClose: () => void, o
       return
     }
     img.classList.remove('on')
+    showFooter()
     img.src = p.url
   }
   img.addEventListener('load', () => {
@@ -185,6 +191,7 @@ export function createDetailPanel(container: HTMLElement, onClose: () => void, o
     const label = photos[index]?.label
     tag.textContent = label ?? ''
     tag.hidden = !label
+    showFooter()
   })
   img.addEventListener('error', () => {
     index++
@@ -264,7 +271,8 @@ export function createDetailPanel(container: HTMLElement, onClose: () => void, o
       }
       note.textContent = d.note ?? ''
       note.hidden = !d.note
-      foot.textContent = d.footer
+      footBase = d.footer
+      showFooter()
     },
     destroy() {
       panel.remove()

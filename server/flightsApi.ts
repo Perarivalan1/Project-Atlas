@@ -1,29 +1,23 @@
 // Flight-data service for ATLAS. Runs inside the Vite dev/preview server.
 //
-// Sources (all free):
-//   - The OpenSky Network: worldwide positions (/world) and the flown track of one aircraft (/track)
+// Sources (all free, no accounts or keys):
+//   - adsb.lol: live aircraft positions (/world). It has no worldwide call, so /world answers with
+//     the area around the map centre: a circle plus a ring of six overlapping 250 nm circles.
 //   - adsbdb.com: aircraft registration, type, owner and photo; route and airline for a callsign (/route)
-//   - Wikipedia: a representative photo of an aircraft type (/type-photo)
+//   - adsb.lol website data: the whole track of one aircraft (/track)
+//   - Wikimedia Commons: photos of a specific aircraft, found by its registration (/photos)
 //
 // The browser never talks to these services directly. This service keeps shared caches,
-// de-duplicates simultaneous requests, tracks the OpenSky credit budget and backs off on errors.
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+// de-duplicates simultaneous requests, remembers positions to build tracks, and backs off on errors.
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { dirname, join } from 'node:path'
 import type { Plugin } from 'vite'
 
 export interface FlightsConfig {
-  statesUrl: string
-  tracksUrl: string
-  tokenUrl: string
+  adsbLolUrl: string
   adsbdbUrl: string
-  wikipediaUrl: string
-  clientId: string | undefined
-  clientSecret: string | undefined
-  pollMs: number // how long a worldwide snapshot stays fresh (also the browser's poll interval)
-  dailyCredits: number // hard cap on OpenSky credits spent per 24 h window
-  timeoutMs: number
-  usageFile: string | undefined // persists the credit counter across restarts
+  commonsUrl: string
+  traceUrl: string
+  pollMs: number // how long a snapshot stays fresh (also the browser's poll interval)
 }
 
 /** One aircraft, compact so a worldwide snapshot stays small. */
@@ -44,7 +38,7 @@ export type WorldRow = [
 ]
 
 interface Snapshot {
-  time: number // OpenSky snapshot time, unix seconds
+  time: number // snapshot time, unix seconds
   rows: WorldRow[]
 }
 
@@ -79,7 +73,7 @@ interface AircraftInfo {
 interface TrackInfo {
   startTime: number
   endTime: number
-  points: Array<[lat: number, lon: number, time: number]>
+  points: Array<[lat: number, lon: number, time: number, altFt: number | null]>
   /** true when the first point is on the ground, i.e. the track begins at takeoff */
   takeoff: boolean
 }
@@ -91,7 +85,7 @@ function causeOf(e: unknown): string {
   return /^[\w .:-]{1,60}$/.test(code) ? ` (${code})` : ''
 }
 
-type ErrorKind = 'rate_limited' | 'budget' | 'forbidden' | 'upstream_error' | 'timeout' | 'network' | 'invalid_response'
+type ErrorKind = 'rate_limited' | 'upstream_error' | 'timeout' | 'network' | 'invalid_response'
 
 interface ErrorInfo {
   kind: ErrorKind
@@ -113,43 +107,28 @@ interface Guard {
   blockedUntil: number
   blockInfo: ErrorInfo | null
   failures: number
+  baseMs?: number
+  maxMs?: number
 }
 
 const newGuard = (label: string): Guard => ({ label, blockedUntil: 0, blockInfo: null, failures: 0 })
 
-const CREDITS_PER_WORLD_REQUEST = 4 // OpenSky charges 4 credits for an unfiltered global request
-const CREDITS_PER_TRACK_REQUEST = 4 // the tracks cost is not documented; counted conservatively
 const MAX_BACKOFF_MS = 15 * 60_000
-const DAY_MS = 86_400_000
-const MAX_TRACK_POINTS = 400
-const SOURCES = ['ADS-B', 'ASTERIX', 'MLAT', 'FLARM']
 const USER_AGENT = 'ATLAS-globe/1.0 (personal project; contact via GitHub)'
 
-export function readConfig(env: Record<string, string | undefined>, cwd: string): FlightsConfig {
-  const clientId = env.OPENSKY_CLIENT_ID?.trim() || undefined
-  const clientSecret = env.OPENSKY_CLIENT_SECRET?.trim() || undefined
-  const authenticated = clientId !== undefined && clientSecret !== undefined
+export function readConfig(env: Record<string, string | undefined>, _cwd: string): FlightsConfig {
   const num = (v: string | undefined, fallback: number) => {
     const n = Number(v)
     return v && Number.isFinite(n) && n > 0 ? n : fallback
   }
   const url = (v: string | undefined, fallback: string) => (v?.trim() || fallback).replace(/\/+$/, '')
   return {
-    statesUrl: url(env.OPENSKY_STATES_URL, 'https://opensky-network.org/api/states/all'),
-    tracksUrl: url(env.OPENSKY_TRACKS_URL, 'https://opensky-network.org/api/tracks'),
-    tokenUrl: url(
-      env.OPENSKY_TOKEN_URL,
-      'https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token',
-    ),
+    adsbLolUrl: url(env.ADSBLOL_URL, 'https://api.adsb.lol/v2'),
     adsbdbUrl: url(env.ADSBDB_URL, 'https://api.adsbdb.com/v0'),
-    wikipediaUrl: url(env.WIKIPEDIA_API_URL, 'https://en.wikipedia.org/w/api.php'),
-    clientId,
-    clientSecret,
-    // Free limits: 400 credits/day anonymous, 4000 with an account (4 credits per worldwide request).
-    pollMs: Math.max(60, num(env.FLIGHTS_POLL_SECONDS, authenticated ? 100 : 300)) * 1000,
-    dailyCredits: num(env.OPENSKY_DAILY_CREDITS, authenticated ? 4000 : 400),
-    timeoutMs: num(env.FLIGHTS_TIMEOUT_SECONDS, 30) * 1000,
-    usageFile: join(cwd, 'node_modules', '.cache', 'atlas-flights-usage.json'),
+    commonsUrl: url(env.COMMONS_API_URL, 'https://commons.wikimedia.org/w/api.php'),
+    traceUrl: url(env.ADSBLOL_TRACE_URL, 'https://adsb.lol/data/traces'),
+    // One refresh is 7 small requests to adsb.lol, shared by everyone looking at the same area.
+    pollMs: Math.max(10, num(env.FLIGHTS_POLL_SECONDS, 30)) * 1000,
   }
 }
 
@@ -165,35 +144,49 @@ function text(v: unknown, max: number): string | null {
 
 const round = (v: number, places = 0) => Math.round(v * 10 ** places) / 10 ** places
 
-/** Converts one OpenSky state vector. Returns null when it has no usable position. */
-function toRow(s: unknown, snapshotTime: number): WorldRow | null {
-  if (!Array.isArray(s)) return null
-  const hex = typeof s[0] === 'string' ? s[0].toLowerCase() : ''
-  const lon = num(s[5])
-  const lat = num(s[6])
-  const at = num(s[3]) ?? num(s[4])
-  if (!/^[0-9a-f]{6}$/.test(hex) || lon === null || lat === null || at === null) return null
-  if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return null
-  const alt = num(s[7]) ?? num(s[13])
-  const gs = num(s[9])
-  const track = num(s[10])
-  const vr = num(s[11])
-  const src = num(s[16])
+/** Converts one aircraft from the adsb.lol (ADSBExchange v2 style) API. */
+function toRowLol(v: unknown, snapshotTime: number): WorldRow | null {
+  if (typeof v !== 'object' || v === null) return null
+  const a = v as Record<string, unknown>
+  const hex = typeof a.hex === 'string' ? a.hex.toLowerCase() : ''
+  const lat = num(a.lat)
+  const lon = num(a.lon)
+  if (!/^[0-9a-f]{6}$/.test(hex) || lat === null || lon === null || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null
+  const ground = a.alt_baro === 'ground'
+  const alt = num(a.alt_baro) ?? num(a.alt_geom)
+  const gs = num(a.gs)
+  const track = num(a.track) ?? num(a.true_heading)
+  const vr = num(a.baro_rate) ?? num(a.geom_rate)
+  const type = typeof a.type === 'string' ? a.type : ''
+  const src = type.startsWith('adsb') || type.startsWith('adsr') ? 'ADS-B' : type.startsWith('mlat') ? 'MLAT' : type.startsWith('tisb') ? 'TIS-B' : null
+  const age = num(a.seen_pos) ?? num(a.seen) ?? 0
+  void snapshotTime
   return [
     hex,
-    text(s[1], 8) ?? '',
+    text(a.flight, 8) ?? '',
     round(lat, 4),
     round(lon, 4),
-    alt === null ? null : round(alt * 3.28084), // m -> ft
-    s[8] === true ? 1 : 0,
-    gs === null ? null : round(gs * 1.943844), // m/s -> kt
+    ground || alt === null ? null : round(alt),
+    ground ? 1 : 0,
+    gs === null ? null : round(gs),
     track === null ? null : round(track),
-    vr === null ? null : round(vr * 196.8504), // m/s -> ft/min
-    text(s[14], 4),
-    src !== null && src >= 0 && src < SOURCES.length ? SOURCES[src] : null,
-    Math.max(0, Math.round(snapshotTime - at)),
-    text(s[2], 40) ?? '',
+    vr === null ? null : round(vr),
+    text(a.squawk, 4),
+    src,
+    Math.max(0, Math.round(age)),
+    '',
   ]
+}
+
+/** Point `nm` nautical miles from (lat, lon) along bearing `deg`. */
+function offsetNm(lat: number, lon: number, deg: number, nm: number): [number, number] {
+  const d = nm / 3440.065
+  const b = (deg * Math.PI) / 180
+  const p1 = (lat * Math.PI) / 180
+  const l1 = (lon * Math.PI) / 180
+  const p2 = Math.asin(Math.sin(p1) * Math.cos(d) + Math.cos(p1) * Math.sin(d) * Math.cos(b))
+  const l2 = l1 + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(p1), Math.cos(d) - Math.sin(p1) * Math.sin(p2))
+  return [(p2 * 180) / Math.PI, ((((l2 * 180) / Math.PI) + 540) % 360) - 180]
 }
 
 function toAirport(v: unknown): Airport | null {
@@ -261,26 +254,6 @@ function toAircraft(body: unknown): AircraftInfo | null {
   return Object.keys(out).length > 0 ? out : null
 }
 
-function toTrack(body: unknown): TrackInfo | null {
-  const b = body as { startTime?: unknown; endTime?: unknown; path?: unknown } | null
-  if (!b || !Array.isArray(b.path)) return null
-  const pts: Array<[number, number, number]> = []
-  let takeoff = false
-  for (const p of b.path) {
-    if (!Array.isArray(p)) continue
-    const t = num(p[0])
-    const lat = num(p[1])
-    const lon = num(p[2])
-    if (t === null || lat === null || lon === null || Math.abs(lat) > 90 || Math.abs(lon) > 180) continue
-    if (pts.length === 0) takeoff = p[5] === true
-    pts.push([round(lat, 4), round(lon, 4), t])
-  }
-  if (pts.length === 0) return null
-  const step = Math.ceil(pts.length / MAX_TRACK_POINTS)
-  const thin = step > 1 ? pts.filter((_, i) => i % step === 0 || i === pts.length - 1) : pts
-  return { startTime: num(b.startTime) ?? thin[0][2], endTime: num(b.endTime) ?? thin[thin.length - 1][2], points: thin, takeoff }
-}
-
 function parseRetryAfter(res: Response): number | undefined {
   const value = res.headers.get('x-rate-limit-retry-after-seconds') ?? res.headers.get('retry-after')
   if (!value) return undefined
@@ -291,52 +264,21 @@ function parseRetryAfter(res: Response): number | undefined {
 }
 
 export function createFlightsHandler(cfg: FlightsConfig) {
-  const authenticated = cfg.clientId !== undefined && cfg.clientSecret !== undefined
-  const sky = newGuard('OpenSky')
+  // Live positions: back off briefly (15 s, doubling to 2 min) so one rate-limit hit never means long silence
+  const lol = { ...newGuard('adsb.lol'), baseMs: 15_000, maxMs: 120_000 }
   const adsbdb = newGuard('adsbdb')
-  const wiki = newGuard('Wikipedia')
+  const commons = newGuard('Wikimedia Commons')
+  const traces = newGuard('adsb.lol traces')
   const cache = new Map<string, { at: number; value: unknown }>()
   const inflight = new Map<string, Promise<{ at: number; value: unknown }>>()
-  let token: { value: string; expiresAt: number } | undefined
   let lastOkAt = 0
   let lastError: (ErrorInfo & { at: number }) | null = null
-  let remaining: number | undefined // only set when OpenSky reports it
-  let usage = loadUsage()
-
-  function loadUsage(): { bucket: number; credits: number } {
-    const bucket = Math.floor(Date.now() / DAY_MS)
-    try {
-      const saved = JSON.parse(readFileSync(cfg.usageFile ?? '', 'utf8')) as { bucket?: number; credits?: number }
-      if (saved.bucket === bucket && typeof saved.credits === 'number') return { bucket, credits: saved.credits }
-    } catch {
-      // no saved counter yet
-    }
-    return { bucket, credits: 0 }
-  }
-
-  function creditsUsed() {
-    const bucket = Math.floor(Date.now() / DAY_MS)
-    if (bucket !== usage.bucket) usage = { bucket, credits: 0 }
-    return usage.credits
-  }
-
-  function spend(credits: number) {
-    creditsUsed()
-    usage.credits += credits
-    if (!cfg.usageFile) return
-    try {
-      mkdirSync(dirname(cfg.usageFile), { recursive: true })
-      writeFileSync(cfg.usageFile, JSON.stringify(usage))
-    } catch {
-      // the counter still works in memory
-    }
-  }
 
   function fail(g: Guard, info: ErrorInfo, backoff: boolean): never {
-    if (g === sky) lastError = { ...info, at: Date.now() }
+    if (g === lol) lastError = { ...info, at: Date.now() }
     if (backoff) {
       g.failures++
-      const wait = Math.min(MAX_BACKOFF_MS, 30_000 * 2 ** (g.failures - 1))
+      const wait = Math.min(g.maxMs ?? MAX_BACKOFF_MS, (g.baseMs ?? 30_000) * 2 ** (g.failures - 1))
       g.blockedUntil = Date.now() + Math.max(wait, (info.retryAfter ?? 0) * 1000)
       g.blockInfo = { ...info, retryAfter: Math.ceil((g.blockedUntil - Date.now()) / 1000) }
     }
@@ -348,96 +290,16 @@ export function createFlightsHandler(cfg: FlightsConfig) {
     if (g.blockedUntil > Date.now()) return
     g.failures = 0
     g.blockInfo = null
-    if (g === sky) {
+    if (g === lol) {
       lastOkAt = Date.now()
       lastError = null
     }
   }
 
-  function budgetExhausted(): never {
-    const retryAfter = Math.ceil(((usage.bucket + 1) * DAY_MS - Date.now()) / 1000)
-    const info: ErrorInfo = { kind: 'budget', message: 'Daily OpenSky credit limit reached', retryAfter }
-    sky.blockedUntil = Date.now() + retryAfter * 1000
-    sky.blockInfo = info
-    return fail(sky, info, false)
-  }
-
-  async function accessToken(): Promise<string> {
-    if (token && token.expiresAt - 30_000 > Date.now()) return token.value
-    let res: Response
-    try {
-      res = await fetch(cfg.tokenUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          grant_type: 'client_credentials',
-          client_id: cfg.clientId ?? '',
-          client_secret: cfg.clientSecret ?? '',
-        }),
-        signal: AbortSignal.timeout(cfg.timeoutMs),
-      })
-    } catch (e) {
-      return fail(sky, { kind: 'network', message: `Could not reach OpenSky sign-in${causeOf(e)}` }, true)
-    }
-    if (!res.ok) {
-      return fail(sky, { kind: 'forbidden', message: 'OpenSky sign-in failed. Check the client id and secret' }, true)
-    }
-    const body = (await res.json().catch(() => null)) as { access_token?: unknown; expires_in?: unknown } | null
-    if (typeof body?.access_token !== 'string') {
-      return fail(sky, { kind: 'invalid_response', message: 'OpenSky sign-in sent invalid data' }, true)
-    }
-    const seconds = typeof body.expires_in === 'number' ? body.expires_in : 1800
-    token = { value: body.access_token, expiresAt: Date.now() + seconds * 1000 }
-    return token.value
-  }
-
-  /** One request to OpenSky: budget, sign-in, error mapping. Returns null for HTTP 404 when allowed. */
-  async function skyRequest(url: string, credits: number, allow404: boolean): Promise<Response | null> {
-    if (creditsUsed() + credits > cfg.dailyCredits) budgetExhausted()
-    if (remaining !== undefined && remaining < credits) budgetExhausted()
-
-    const headers: Record<string, string> = { accept: 'application/json' }
-    if (authenticated) headers.authorization = `Bearer ${await accessToken()}`
-
-    spend(credits)
-    let res: Response
-    try {
-      res = await fetch(url, { headers, signal: AbortSignal.timeout(cfg.timeoutMs) })
-    } catch (e) {
-      const timedOut = e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
-      return fail(
-        sky,
-        { kind: timedOut ? 'timeout' : 'network', message: timedOut ? 'OpenSky request timed out' : `Could not reach OpenSky${causeOf(e)}` },
-        true,
-      )
-    }
-
-    if (res.headers.has('x-rate-limit-remaining')) {
-      const n = Number(res.headers.get('x-rate-limit-remaining'))
-      if (Number.isFinite(n)) remaining = n
-    }
-    if (res.status === 429) {
-      const retryAfter = Math.min(parseRetryAfter(res) ?? 60, 86_400)
-      return fail(sky, { kind: 'rate_limited', message: 'OpenSky rate limit reached', retryAfter }, true)
-    }
-    if (res.status === 401) {
-      token = undefined
-      return fail(sky, { kind: 'forbidden', message: 'OpenSky rejected the credentials (401)' }, true)
-    }
-    if (res.status === 403) return fail(sky, { kind: 'forbidden', message: 'OpenSky refused the request (403)' }, true)
-    if (res.status === 404 && allow404) {
-      await res.body?.cancel()
-      succeed(sky)
-      return null
-    }
-    if (!res.ok) return fail(sky, { kind: 'upstream_error', message: `OpenSky error (${res.status})` }, true)
-    return res
-  }
-
   // ---- own position recorder ----
   // Every world snapshot is also remembered here, so a plane's track grows for as long as this
   // server runs. A plane seen on the ground starts a fresh track, so that track begins at takeoff.
-  const rec = new Map<string, { last: number; pts: Array<[number, number, number]>; takeoff: boolean }>()
+  const rec = new Map<string, { last: number; pts: Array<[number, number, number, number | null]>; takeoff: boolean }>()
   const REC_MAX_POINTS = 400
   const REC_KEEP_S = 3 * 3600
 
@@ -446,13 +308,13 @@ export function createFlightsHandler(cfg: FlightsConfig) {
       const t = time - r[11]
       let e = rec.get(r[0])
       if (r[5] === 1) {
-        rec.set(r[0], { last: t, pts: [[round(r[2], 4), round(r[3], 4), t]], takeoff: true })
+        rec.set(r[0], { last: t, pts: [[round(r[2], 4), round(r[3], 4), t, 0]], takeoff: true })
         continue
       }
       if (!e) rec.set(r[0], (e = { last: t, pts: [], takeoff: false }))
       const prev = e.pts[e.pts.length - 1]
       if (prev && t <= prev[2]) continue
-      e.pts.push([round(r[2], 4), round(r[3], 4), t])
+      e.pts.push([round(r[2], 4), round(r[3], 4), t, r[4]])
       e.last = t
       if (e.pts.length > REC_MAX_POINTS) {
         e.pts.splice(0, e.pts.length - REC_MAX_POINTS)
@@ -465,39 +327,140 @@ export function createFlightsHandler(cfg: FlightsConfig) {
   function recorded(hex: string): TrackInfo | null {
     const e = rec.get(hex)
     if (!e || e.pts.length < 2) return null
-    return { startTime: e.pts[0][2], endTime: e.pts[e.pts.length - 1][2], points: e.pts.map((p) => [p[0], p[1], p[2]] as [number, number, number]), takeoff: e.takeoff }
+    return { startTime: e.pts[0][2], endTime: e.pts[e.pts.length - 1][2], points: e.pts.map((p) => [p[0], p[1], p[2], p[3]]), takeoff: e.takeoff }
   }
 
-  async function fetchWorld(): Promise<Snapshot> {
-    const res = (await skyRequest(cfg.statesUrl, CREDITS_PER_WORLD_REQUEST, false)) as Response
-    let body: { time?: unknown; states?: unknown } | null
+  // ---- whole-flight track from the adsb.lol website data ----
+  const traceUrls = (hex: string) => [
+    `${cfg.traceUrl}/${hex.slice(-2)}/trace_full_${hex}.json`,
+    `${cfg.traceUrl}/${hex.slice(-2)}/trace_recent_${hex}.json`,
+  ]
+
+  async function rawJson(target: string): Promise<{ status: number; body?: unknown; error?: string }> {
     try {
-      body = (await res.json()) as { time?: unknown; states?: unknown } | null
-    } catch {
-      return fail(sky, { kind: 'invalid_response', message: 'OpenSky sent invalid data' }, true)
+      const r = await fetch(target, { headers: { accept: 'application/json', 'user-agent': USER_AGENT }, signal: AbortSignal.timeout(12_000) })
+      if (!r.ok) {
+        await r.body?.cancel()
+        return { status: r.status }
+      }
+      return { status: r.status, body: await r.json() }
+    } catch (e) {
+      return { status: 0, error: causeOf(e).replace(/[() ]/g, '') || 'failed' }
     }
-    const time = num(body?.time)
-    // `states` is null when OpenSky has nothing to report
-    if (time === null || (body?.states !== null && !Array.isArray(body?.states))) {
-      return fail(sky, { kind: 'invalid_response', message: 'OpenSky sent invalid data' }, true)
-    }
-    const rows = ((body?.states as unknown[] | null) ?? []).map((s) => toRow(s, time)).filter((r): r is WorldRow => r !== null)
-    succeed(sky)
-    record(time, rows)
-    return { time, rows }
   }
 
-  async function fetchTrack(hex: string): Promise<TrackInfo | null> {
-    const res = await skyRequest(`${cfg.tracksUrl}?icao24=${hex}&time=0`, CREDITS_PER_TRACK_REQUEST, true)
-    if (!res) return null
-    let body: unknown
-    try {
-      body = await res.json()
-    } catch {
-      return fail(sky, { kind: 'invalid_response', message: 'OpenSky sent invalid track data' }, true)
+  /** readsb trace format: { timestamp, trace: [[secondsAfterTimestamp, lat, lon, alt|'ground', ...], ...] } */
+  function parseTrace(body: unknown): TrackInfo | null {
+    const b = body as { timestamp?: unknown; trace?: unknown } | null
+    const base = num(b?.timestamp)
+    if (!b || base === null || !Array.isArray(b.trace)) return null
+    type P = { t: number; lat: number; lon: number; alt: number | null; ground: boolean }
+    const pts: P[] = []
+    for (const row of b.trace) {
+      if (!Array.isArray(row)) continue
+      const dt = num(row[0])
+      const lat = num(row[1])
+      const lon = num(row[2])
+      if (dt === null || lat === null || lon === null || Math.abs(lat) > 90 || Math.abs(lon) > 180) continue
+      const ground = row[3] === 'ground'
+      pts.push({ t: Math.round(base + dt), lat, lon, alt: ground ? 0 : num(row[3]), ground })
     }
-    succeed(sky)
-    return toTrack(body)
+    // The file covers the whole day. Keep only the latest flight: start at its takeoff, or after a long silence.
+    let start = 0
+    for (let i = 1; i < pts.length; i++) {
+      if (pts[i].t - pts[i - 1].t > 4 * 3600 || (pts[i - 1].ground && !pts[i].ground)) start = pts[i - 1].ground ? i - 1 : i
+    }
+    let leg = pts.slice(start)
+    const firstAir = leg.findIndex((p) => !p.ground)
+    if (firstAir < 0) return null
+    const takeoff = leg[0].ground
+    leg = leg.slice(Math.max(0, firstAir - 1))
+    const step = Math.ceil(leg.length / 1200)
+    const thin = step > 1 ? leg.filter((_, i) => i % step === 0 || i === leg.length - 1) : leg
+    if (thin.length < 2) return null
+    return {
+      startTime: thin[0].t,
+      endTime: thin[thin.length - 1].t,
+      points: thin.map((p) => [round(p.lat, 4), round(p.lon, 4), p.t, p.alt === null ? null : round(p.alt)]),
+      takeoff,
+    }
+  }
+
+  async function fetchLolTrace(hex: string): Promise<TrackInfo | null> {
+    for (const target of traceUrls(hex)) {
+      const r = await rawJson(target)
+      const track = r.body === undefined ? null : parseTrace(r.body)
+      if (track) return track
+    }
+    return null
+  }
+
+  /**
+   * adsb.lol has no worldwide call, so this covers a region: a circle at the centre plus a
+   * ring of six overlapping ones (about 650 nm out). Failing circles are skipped as long as one works.
+   */
+  /** One adsb.lol point request. A 429 is reported to the caller instead of blocking everything at once. */
+  async function lolPoint(target: string): Promise<unknown> {
+    let res: Response
+    try {
+      res = await fetch(target, { headers: { accept: 'application/json', 'user-agent': USER_AGENT }, signal: AbortSignal.timeout(10_000) })
+    } catch (e) {
+      const timedOut = e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
+      throw new FlightsError({ kind: timedOut ? 'timeout' : 'network', message: timedOut ? 'adsb.lol timed out' : 'Could not reach adsb.lol' })
+    }
+    if (res.status === 429) {
+      await res.body?.cancel()
+      throw new FlightsError({ kind: 'rate_limited', message: 'adsb.lol rate limit reached', retryAfter: Math.min(parseRetryAfter(res) ?? 30, 120) })
+    }
+    if (!res.ok) {
+      await res.body?.cancel()
+      throw new FlightsError({ kind: 'upstream_error', message: `adsb.lol error (${res.status})` })
+    }
+    try {
+      return await res.json()
+    } catch {
+      throw new FlightsError({ kind: 'invalid_response', message: 'adsb.lol sent invalid data' })
+    }
+  }
+
+  async function fetchLolRegion(lat: number, lon: number, circles: number): Promise<Snapshot> {
+    const centres: Array<[number, number]> =
+      circles <= 1 ? [[lat, lon]] : [[lat, lon], ...[0, 60, 120, 180, 240, 300].map((b) => offsetNm(lat, lon, b, 400))]
+    // Spread the requests out (a burst of 7 at once is what gets rate-limited)
+    const results = await Promise.allSettled(
+      centres.map(async ([la, lo], i) => {
+        if (i) await new Promise((r) => setTimeout(r, i * 250))
+        return lolPoint(`${cfg.adsbLolUrl}/point/${la.toFixed(3)}/${lo.toFixed(3)}/250`)
+      }),
+    )
+    const rows = new Map<string, WorldRow>()
+    let ok = 0
+    let firstError: unknown
+    let time = Math.floor(Date.now() / 1000)
+    for (const r of results) {
+      if (r.status === 'rejected') {
+        firstError ??= r.reason
+        continue
+      }
+      const body = r.value as { ac?: unknown; aircraft?: unknown; now?: unknown } | null
+      const list = body?.ac ?? body?.aircraft
+      if (!Array.isArray(list)) continue
+      ok++
+      const now = num(body?.now)
+      if (now !== null) time = Math.floor(now > 1e11 ? now / 1000 : now)
+      for (const a of list) {
+        const row = toRowLol(a, time)
+        if (row && !rows.has(row[0])) rows.set(row[0], row)
+      }
+    }
+    if (ok === 0) {
+      const info = firstError instanceof FlightsError ? firstError.info : { kind: 'invalid_response' as const, message: 'adsb.lol sent invalid data' }
+      return fail(lol, info, true)
+    }
+    succeed(lol)
+    const all = [...rows.values()]
+    record(time, all)
+    return { time, rows: all }
   }
 
   /** GET JSON from a free community API. Returns null on HTTP 404. */
@@ -588,47 +551,83 @@ export function createFlightsHandler(cfg: FlightsConfig) {
       toRoute(await getJson(adsbdb, `${cfg.adsbdbUrl}/callsign/${callsign}`)),
     )
 
-  /** Lead image of the best-matching Wikipedia article whose title passes `accept`. */
-  async function wikiLeadImage(
-    query: string,
-    accept: (title: string) => boolean,
-  ): Promise<{ url: string; title: string; page: string } | null> {
+  // ---- photos of a specific aircraft, from Wikimedia Commons ----
+  interface PhotoInfo {
+    url: string
+    page: string
+    credit: string
+    kind: 'exact' | 'similar'
+  }
+
+  const plain = (v: unknown, max: number) =>
+    (typeof v === 'string' ? v : '')
+      .replace(/<[^>]*>/g, '')
+      .replace(/&amp;/g, '&')
+      .replace(/&quot;/g, '"')
+      .replace(/&#0?39;/g, "'")
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, max)
+
+  /** First Commons image whose file name passes `accept` (given lower-case). */
+  async function commonsImage(query: string, accept: (title: string) => boolean, kind: PhotoInfo['kind']): Promise<PhotoInfo | null> {
     const params = new URLSearchParams({
       action: 'query',
       format: 'json',
       formatversion: '2',
       generator: 'search',
       gsrsearch: query,
-      gsrnamespace: '0',
-      gsrlimit: '5',
-      prop: 'pageimages',
-      piprop: 'thumbnail',
-      pithumbsize: '640',
+      gsrnamespace: '6',
+      gsrlimit: '12',
+      prop: 'imageinfo',
+      iiprop: 'url|extmetadata|mime',
+      iiurlwidth: '640',
+      iiextmetadatafilter: 'Artist|LicenseShortName',
     })
-    const body = (await getJson(wiki, `${cfg.wikipediaUrl}?${params}`)) as {
-      query?: { pages?: Array<{ title?: string; index?: number; thumbnail?: { source?: string } }> }
-    } | null
+    type Page = {
+      title?: string
+      index?: number
+      imageinfo?: Array<{ thumburl?: string; descriptionurl?: string; mime?: string; extmetadata?: Record<string, { value?: unknown }> }>
+    }
+    const body = (await getJson(commons, `${cfg.commonsUrl}?${params}`)) as { query?: { pages?: Page[] } } | null
     const pages = [...(body?.query?.pages ?? [])].sort((a, b) => (a.index ?? 99) - (b.index ?? 99))
     for (const p of pages) {
-      const title = text(p.title, 120)
-      const src = text(p.thumbnail?.source, 400)
-      if (!title || !src || !/^https:\/\/upload\.wikimedia\.org\//.test(src)) continue
-      if (accept(title.toLowerCase())) {
-        return { url: src, title, page: `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, '_'))}` }
+      const title = text(p.title, 200)
+      const info = p.imageinfo?.[0]
+      const thumb = httpsUrl(info?.thumburl)
+      if (!title || !info || !thumb || !/^https:\/\/upload\.wikimedia\.org\//.test(thumb)) continue
+      if (!/^image\/(jpeg|png)$/.test(info.mime ?? '') || !accept(title.toLowerCase())) continue
+      const artist = plain(info.extmetadata?.Artist?.value, 40)
+      const licence = plain(info.extmetadata?.LicenseShortName?.value, 20)
+      return {
+        url: thumb,
+        page: httpsUrl(info.descriptionurl) ?? 'https://commons.wikimedia.org',
+        credit: [artist, licence].filter(Boolean).join(', ') || 'Wikimedia Commons',
+        kind,
       }
     }
     return null
   }
 
   /**
-   * Representative photo of an aircraft TYPE (e.g. "Airbus A320"), used when no photo of the
-   * individual airframe exists. The panel labels it as not being this aircraft.
+   * Photos for one aircraft: first a picture whose file name carries its registration (so it is
+   * this very aircraft), then a picture of the same type in the same airline's colours.
    */
-  function fetchTypePhoto(name: string) {
-    // "Airbus A320-232" -> model token "a320"; "Boeing 737-8AS" -> "737"
-    const model = name.toLowerCase().split(/\s+/).map((w) => w.split('-')[0]).find((w) => /\d/.test(w)) ?? ''
-    if (!model) return Promise.resolve(null)
-    return wikiLeadImage(name.replace(/-\w+/g, ''), (t) => t.includes(model) && !/^(list|accidents|incidents)/.test(t))
+  async function fetchPhotos(reg: string, typeCode: string, airline: string): Promise<PhotoInfo[]> {
+    const out: PhotoInfo[] = []
+    const norm = (v: string) => v.toLowerCase().replace(/[^a-z0-9]/g, '')
+    const regNorm = norm(reg)
+    if (regNorm.length >= 4) {
+      const exact = await commonsImage(reg, (t) => norm(t).includes(regNorm), 'exact')
+      if (exact) out.push(exact)
+    }
+    const model = typeCode.toLowerCase().split(/[\s-]+/).find((w) => /\d/.test(w)) ?? ''
+    const carrier = airline.toLowerCase().split(/\s+/).find((w) => w.length >= 3 && !/^(air|airlines?|airways)$/.test(w)) ?? ''
+    if (model.length >= 3 && carrier) {
+      const similar = await commonsImage(`${airline} ${model}`, (t) => t.includes(carrier) && norm(t).includes(model), 'similar')
+      if (similar && !out.some((p) => p.url === similar.url)) out.push(similar)
+    }
+    return out
   }
 
   function json(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) {
@@ -640,7 +639,7 @@ export function createFlightsHandler(cfg: FlightsConfig) {
   }
 
   function sendError(res: ServerResponse, info: ErrorInfo) {
-    const status = info.kind === 'rate_limited' || info.kind === 'budget' ? 429 : info.kind === 'timeout' ? 504 : 502
+    const status = info.kind === 'rate_limited' ? 429 : info.kind === 'timeout' ? 504 : 502
     json(res, status, { error: info }, info.retryAfter ? { 'retry-after': String(info.retryAfter) } : {})
   }
 
@@ -652,59 +651,79 @@ export function createFlightsHandler(cfg: FlightsConfig) {
     ...(r.error ? { error: r.error } : {}),
   })
 
+  function worldBody(r: Result<Snapshot>) {
+    return {
+      ...meta(r),
+      provider: 'adsb.lol',
+      coverage: 'region' as const,
+      attribution: 'Flight data: adsb.lol, https://adsb.lol',
+      time: r.entry.value.time,
+      count: r.entry.value.rows.length,
+      rows: r.entry.value.rows,
+    }
+  }
+
   return async function handler(req: IncomingMessage, res: ServerResponse, next: (err?: unknown) => void) {
     if (req.method !== 'GET') return next()
     const url = new URL(req.url ?? '/', 'http://localhost')
     try {
+      if (url.pathname === '/diag') {
+        // Connectivity check for deployment problems. Touches only site root pages (no API requests used)
+        // and reports status, timing and error code only.
+        const probe = async (name: string, target: string) => {
+          const t0 = Date.now()
+          try {
+            const r = await fetch(target, { method: 'GET', signal: AbortSignal.timeout(9000), redirect: 'manual' })
+            return [name, { ok: true, status: r.status, ms: Date.now() - t0 }] as const
+          } catch (e) {
+            return [name, { ok: false, ms: Date.now() - t0, error: causeOf(e).replace(/[() ]/g, '') || 'failed' }] as const
+          }
+        }
+        const results = await Promise.all([
+          probe('adsblol_api', new URL(cfg.adsbLolUrl).origin + '/'),
+          probe('adsbdb', new URL(cfg.adsbdbUrl).origin + '/'),
+          probe('example_com', 'https://example.com/'),
+        ])
+        return json(res, 200, Object.fromEntries(results))
+      }
+
       if (url.pathname === '/status') {
         const now = Date.now()
         return json(res, 200, {
-          provider: 'opensky',
-          authenticated,
+          provider: 'adsb.lol',
           pollMs: cfg.pollMs,
-          creditsPerRequest: CREDITS_PER_WORLD_REQUEST,
-          dailyCredits: cfg.dailyCredits,
-          creditsUsedToday: creditsUsed(), // counted by this server, not an OpenSky-reported figure
-          windowResetsAt: (usage.bucket + 1) * DAY_MS,
-          apiRemaining: remaining ?? null, // null unless OpenSky reported it
-          blockedForSeconds: sky.blockedUntil > now ? Math.ceil((sky.blockedUntil - now) / 1000) : 0,
+          blockedForSeconds: lol.blockedUntil > now ? Math.ceil((lol.blockedUntil - now) / 1000) : 0,
           lastOkAt: lastOkAt || null,
           lastError,
+          aircraftRecorded: rec.size,
         })
       }
 
       if (url.pathname === '/world') {
+        // Centre of the area to load, rounded so everyone looking at the same part shares one request.
+        const wide = url.searchParams.get('wide') === '1'
+        const grid = wide ? 5 : 1
+        const qLat = Math.max(-75, Math.min(75, Math.round((Number(url.searchParams.get('lat')) || 30) / grid) * grid))
+        const qLon = Math.max(-180, Math.min(180, Math.round((Number(url.searchParams.get('lon')) || 10) / grid) * grid))
+        const circles = wide ? 7 : 1
         // A little shorter than the browser's poll interval, so its next request is never answered from cache.
-        const r = await cached('world', cfg.pollMs * 0.9, sky, fetchWorld)
-        return json(res, 200, {
-          ...meta(r),
-          attribution: 'Flight data: The OpenSky Network, https://opensky-network.org',
-          time: r.entry.value.time,
-          count: r.entry.value.rows.length,
-          rows: r.entry.value.rows,
-        })
+        const r = await cached(`world:${qLat}:${qLon}:${circles}`, cfg.pollMs * 0.9, lol, () => fetchLolRegion(qLat, qLon, circles))
+        return json(res, 200, { ...worldBody(r), center: { lat: qLat, lon: qLon } })
       }
 
       const track = /^\/track\/([0-9a-fA-F]{6})$/.exec(url.pathname)
       if (track) {
         const hex = track[1].toLowerCase()
-        // What this server has recorded itself is free and exact; OpenSky's track is a bonus.
         const mine = recorded(hex)
-        let sky_: Result<TrackInfo | null> | undefined
-        try {
-          sky_ = await cached(`tr:${hex}`, 90_000, sky, () => fetchTrack(hex))
-        } catch (e) {
-          if (!mine) throw e
-        }
-        const theirs = sky_?.entry.value ?? null
+        const theirs = (await cached(`tl:${hex}`, 60_000, traces, () => fetchLolTrace(hex))).entry.value
         if (theirs && mine) {
-          // OpenSky's track up to its last point, then our own later positions
+          // adsb.lol's whole track, then anything this server recorded after its last point
           const end = theirs.points[theirs.points.length - 1][2]
           const later = mine.points.filter((p) => p[2] > end)
-          return json(res, 200, { ...(sky_ ? meta(sky_) : {}), source: 'opensky+recorded', track: { ...theirs, endTime: Math.max(theirs.endTime, mine.endTime), points: [...theirs.points, ...later] } })
+          return json(res, 200, { source: 'adsb.lol', track: { ...theirs, endTime: Math.max(theirs.endTime, mine.endTime), points: [...theirs.points, ...later] } })
         }
-        if (theirs) return json(res, 200, { ...meta(sky_!), source: 'opensky', track: theirs })
-        return json(res, 200, { ...(sky_ ? meta(sky_) : {}), source: mine ? 'recorded' : 'opensky', track: mine })
+        if (theirs) return json(res, 200, { source: 'adsb.lol', track: theirs })
+        return json(res, 200, { source: 'recorded', track: mine })
       }
 
       const route = /^\/route\/([0-9a-fA-F]{6})$/.exec(url.pathname)
@@ -731,11 +750,25 @@ export function createFlightsHandler(cfg: FlightsConfig) {
         })
       }
 
-      if (url.pathname === '/type-photo') {
-        const name = (url.searchParams.get('name') ?? '').trim().slice(0, 60)
-        if (name.length < 3) return json(res, 400, { error: { kind: 'bad_request', message: 'name is required' } })
-        const r = await cached(`ty:${name.toLowerCase()}`, 14 * 86_400_000, wiki, () => fetchTypePhoto(name))
-        return json(res, 200, { photo: r.entry.value })
+      if (url.pathname === '/photos') {
+        const q = (k: string, max: number) => (url.searchParams.get(k) ?? '').trim().slice(0, max)
+        const reg = q('reg', 12)
+        const type = q('type', 30)
+        const airline = q('airline', 50)
+        if (!/^[A-Za-z0-9-]{3,12}$/.test(reg) && !(type && airline)) return json(res, 200, { photos: [] })
+        const r = await cached(`ph:${reg}|${type}|${airline}`.toLowerCase(), 7 * 86_400_000, commons, () => fetchPhotos(reg, type, airline))
+        return json(res, 200, { photos: r.entry.value })
+      }
+
+      const traceTest = /^\/trace-test\/([0-9a-fA-F]{6})$/.exec(url.pathname)
+      if (traceTest) {
+        // For checking deployments: which trace address answers for this aircraft
+        const out = []
+        for (const target of traceUrls(traceTest[1].toLowerCase())) {
+          const r = await rawJson(target)
+          out.push({ url: target, status: r.status, error: r.error, points: r.body === undefined ? undefined : (parseTrace(r.body)?.points.length ?? 0) })
+        }
+        return json(res, 200, out)
       }
 
       return json(res, 404, { error: { kind: 'not_found', message: 'Unknown flights endpoint' } })

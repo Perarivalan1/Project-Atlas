@@ -1,5 +1,5 @@
 // Live flight layer for the ATLAS globe. Positions come from /api/flights/world (see
-// server/flightsApi.ts), a cached worldwide snapshot from The OpenSky Network.
+// server/flightsApi.ts), the aircraft around the map centre from adsb.lol, loaded again when you move the map far away.
 // Aircraft are drawn as one MapLibre symbol layer, never as per-aircraft DOM elements,
 // and only those on the visible side of the globe are handed to the map.
 // Selecting an aircraft loads its route, photo and flown track and draws its path.
@@ -13,8 +13,26 @@ import { createFlightHud, type Dot } from './flightHud'
 const API = '/api/flights'
 const ID = 'flights'
 const RING_ID = 'flights-selected'
+// Below this zoom the map shows a big part of the world, so 7 overlapping areas are loaded; above it just 1
+const WIDE_BELOW_ZOOM = 5
 const PATH_SOURCE = 'atlas-flight-path'
 const FLOWN_LAYER = 'atlas-flight-flown'
+const HEAD_LAYER = 'atlas-flight-head'
+const TRAIL_SOURCE = 'atlas-flight-trail'
+
+// Track colour by altitude in feet (like adsb.lol): low = orange, then yellow, green, cyan, blue, purple
+const ALT_STOPS: Array<[number, string]> = [
+  [0, '#ff5a1f'],
+  [1000, '#ff9500'],
+  [2500, '#ffd60a'],
+  [5000, '#a6e22e'],
+  [8000, '#2ee66b'],
+  [12000, '#1de9d0'],
+  [20000, '#18b4ff'],
+  [30000, '#6a6bff'],
+  [40000, '#e040fb'],
+]
+const ALT_COLOR = ['interpolate', ['linear'], ['get', 'alt'], ...ALT_STOPS.flat()] as unknown as ExpressionSpecification
 const ESTIMATE_LAYER = 'atlas-flight-estimate'
 
 const MAX_POSITION_AGE_S = 180 // ignore reports that were already old when received
@@ -82,6 +100,7 @@ interface WorldBody {
   ageMs: number
   stale: boolean
   error?: ApiError
+  center?: { lat: number; lon: number }
 }
 
 interface AirportInfo {
@@ -119,12 +138,12 @@ interface RouteBody {
 }
 
 interface TrackBody {
-  track: { points: Array<[lat: number, lon: number, time: number]>; takeoff?: boolean } | null
+  track: { points: Array<[lat: number, lon: number, time: number, altFt: number | null]>; takeoff?: boolean } | null
   source?: string
 }
 
-interface PhotoBody {
-  photo: { url: string; title: string; page: string } | null
+interface PhotosBody {
+  photos: Array<{ url: string; page: string; credit: string; kind: 'exact' | 'similar' }>
 }
 
 class RequestError extends Error {
@@ -144,8 +163,7 @@ const ICONS: Record<AircraftCategory, string> = {
 }
 
 /**
- * Conservative callsign-only classification. OpenSky rows carry no aircraft type or
- * operator, so this is a visual hint rather than verified identity.
+ * Conservative callsign-only classification. adsb.lol rows carry no operator, so this is a visual hint rather than verified identity.
  */
 function classifyAircraft(callsign?: string): AircraftCategory {
   const value = callsign?.trim().toUpperCase().replace(/\s+/g, '')
@@ -228,8 +246,9 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   let enabled = true
   let busy = false
   let stopped = false
-  let pollMs = 100_000
-  let authenticated = true
+  let pollMs = 30_000
+  let regionWide = true
+  let regionCenter: { lat: number; lon: number } | undefined
   let dataAt = 0 // when the shown snapshot was fetched upstream
   let lastError: string | null = null
   let fails = 0
@@ -253,16 +272,17 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   let info: RouteBody | undefined
   let infoState: 'idle' | 'loading' | 'done' | 'error' = 'idle'
   let infoError: string | undefined
-  let track: Array<[number, number, number]> | undefined // flown path from OpenSky, [lon, lat, time s]
+  let track: Array<[number, number, number, number]> | undefined // saved path, [lon, lat, time s, altitude ft]
   // Every position this page has received per aircraft, [lon, lat, time s], so the line already
   // has a history when you click a plane.
-  const history = new Map<string, Array<[number, number, number]>>()
-  let typePhoto: { url: string; page: string } | undefined
-  let typeRequested = false
+  const history = new Map<string, Array<[number, number, number, number]>>()
+  let commonsPhotos: Array<{ url: string; page: string; credit: string; kind: 'exact' | 'similar' }> = []
+  let photosRequested = false
   let trackTakeoff = false
   let estimateDrawn = false
   let trackLineKey = ''
-  let trackLineCache: Array<[number, number]> = []
+  let trackLineCache: Array<[number, number, number]> = []
+  let trailKey = ''
 
   const everything = (): Tracked[] => (extra && !aircraft.has(extra.hex) ? [...aircraft.values(), extra] : [...aircraft.values()])
   const find = (hex: string | undefined) => (hex ? (aircraft.get(hex) ?? (extra?.hex === hex ? extra : undefined)) : undefined)
@@ -279,13 +299,16 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     layout: { 'line-cap': 'round', 'line-join': 'round' },
     paint: { 'line-color': '#55c8ff', 'line-width': 1.8, 'line-opacity': 0.6, 'line-dasharray': [1, 2.2] },
   })
+  map.addSource(TRAIL_SOURCE, { type: 'geojson', data: EMPTY })
+  const trailPaint = { 'line-color': ALT_COLOR, 'line-width': 3, 'line-opacity': 1 }
+  map.addLayer({ id: FLOWN_LAYER, type: 'line', source: TRAIL_SOURCE, layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: trailPaint })
   map.addLayer({
-    id: FLOWN_LAYER,
+    id: HEAD_LAYER,
     type: 'line',
     source: PATH_SOURCE,
     filter: ['==', ['get', 'kind'], 'flown'],
     layout: { 'line-cap': 'round', 'line-join': 'round' },
-    paint: { 'line-color': '#55c8ff', 'line-width': 2.6, 'line-opacity': 0.95 },
+    paint: trailPaint,
   })
 
   for (const category of Object.keys(ICONS) as AircraftCategory[]) {
@@ -296,7 +319,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     type: 'geojson',
     data: EMPTY,
     attribution:
-      '<a href="https://opensky-network.org" target="_blank" rel="noreferrer">OpenSky Network</a>',
+      '<a href="https://adsb.lol" target="_blank" rel="noreferrer">adsb.lol</a>',
   })
   const sizeFor = (base: number) =>
     [
@@ -324,26 +347,26 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       'icon-color': [
         'case',
         ['get', 'selected'],
-        '#70dcff',
+        '#ffffff',
         ['get', 'stale'],
-        '#788594',
+        '#6b7886',
         [
           'match',
           ['get', 'category'],
           'commercial',
-          '#58b9ff',
+          '#22d3ee',
           'cargo',
-          '#f4b84a',
+          '#ffab1a',
           'military',
-          '#ff6b6b',
+          '#ff4560',
           'private',
-          '#65d6a0',
-          '#c5ced8',
+          '#b6f23a',
+          '#9aa8b6',
         ],
       ],
       'icon-opacity': ['case', ['get', 'stale'], 0.48, 1],
-      'icon-halo-color': ['case', ['get', 'selected'], '#38bdf8', '#07111c'],
-      'icon-halo-width': ['case', ['get', 'selected'], 2.2, 1.35],
+      'icon-halo-color': ['case', ['get', 'selected'], '#e040fb', '#020a14'],
+      'icon-halo-width': ['case', ['get', 'selected'], 2.4, 1.6],
     },
   })
   map.addLayer({
@@ -353,7 +376,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     filter: ['==', ['get', 'selected'], true],
     paint: { 'circle-radius': 17, 'circle-color': 'rgba(0,0,0,0)', 'circle-stroke-color': '#4cc9f0', 'circle-stroke-width': 1.5 },
   })
-  const layers = [ESTIMATE_LAYER, FLOWN_LAYER, ID, RING_ID]
+  const layers = [ESTIMATE_LAYER, FLOWN_LAYER, HEAD_LAYER, ID, RING_ID]
 
   const tip = new Popup({ closeButton: false, closeOnClick: false, offset: 14, className: 'atlas-flight-tip' })
 
@@ -362,9 +385,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   function uiState(): { dot: Dot; text: string; note: string | null } {
     const now = Date.now()
-    const note = authenticated
-      ? `Worldwide · every ${every(pollMs)}`
-      : `Anonymous · every ${every(pollMs)}`
+    const note = `Area around the map · every ${every(pollMs)}`
     if (!enabled) return { dot: 'grey', text: 'Off', note: null }
     if (lastError) {
       return { dot: 'red', text: dataAt ? `${lastError} · data is ${ago(now - dataAt).replace(' ago', '')} old` : lastError, note }
@@ -375,7 +396,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   }
 
   // ---- selected-flight details panel ----
-  const detail = createDetailPanel(map.getContainer(), () => select(undefined), () => requestTypePhoto())
+  const detail = createDetailPanel(map.getContainer(), () => select(undefined), () => undefined)
 
   /**
    * The route comes from a callsign lookup, and airlines reuse one callsign for several legs a
@@ -451,11 +472,13 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       }
     }
 
+    // This exact aircraft first (Commons, found by registration), then adsbdb's photo, last a similar aircraft
     const photos: DetailData['photos'] = []
-    for (const url of [ac?.photo, ac?.photoThumb]) if (url && !photos.some((p) => p.url === url)) photos.push({ url })
-    const hasAirframePhoto = photos.length > 0
-    if (typePhoto) photos.push({ url: typePhoto.url, label: 'Typical aircraft of this type' })
-    const sources = ['OpenSky', 'adsbdb', ...(photos.length ? [hasAirframePhoto ? 'Photo: airport-data.com / Wikipedia' : 'Photo: Wikipedia'] : [])]
+    const credit = (c: { credit: string }) => `${c.credit}, Wikimedia Commons`
+    for (const c of commonsPhotos) if (c.kind === 'exact') photos.push({ url: c.url, credit: credit(c) })
+    for (const url of [ac?.photo, ac?.photoThumb]) if (url && !photos.some((p) => p.url === url)) photos.push({ url, credit: 'airport-data.com' })
+    for (const c of commonsPhotos) if (c.kind === 'similar') photos.push({ url: c.url, label: 'Similar aircraft, same airline', credit: credit(c) })
+    const sources = ['adsb.lol', 'adsbdb']
     const operator = rawRoute?.airline?.name ?? ac?.owner
     return {
       title: route?.flightNumber ?? label(a),
@@ -501,38 +524,66 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
    * The saved track as a drawable line. When it begins at takeoff, the start is drawn along the
    * runway of the airport it left from (an approximation: only the runway's position is real).
    */
-  function trackLine(): Array<[number, number]> {
+  function trackLine(): Array<[number, number, number]> {
     const key = `${track?.length ?? 0}:${trackTakeoff}`
     if (key === trackLineKey) return trackLineCache
     trackLineKey = key
-    const pts = (track ?? []).map(([lon, lat]) => [lon, lat] as [number, number])
+    const pts = (track ?? []).map(([lon, lat, , alt]) => [lon, lat, alt] as [number, number, number])
     trackLineCache = (trackTakeoff ? airports.takeoffOnRunway(pts) : undefined) ?? pts
     return trackLineCache
   }
 
-  /** The line from where the aircraft was first known to its current position. */
+  /** Cuts a list of [lon, lat, alt] into short pieces, each with its own altitude, for the coloured trail. */
+  function colouredSegments(pts: Array<[number, number, number]>): Feature[] {
+    const out: Feature[] = []
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1]
+      const b = pts[i]
+      const alt = Math.round((a[2] + b[2]) / 2)
+      for (const part of splitAtAntimeridian([[a[0], a[1]], [b[0], b[1]]])) {
+        out.push({ type: 'Feature', properties: { alt }, geometry: { type: 'LineString', coordinates: part } })
+      }
+    }
+    return out
+  }
+
+  /** The line from where the aircraft started to its current position, coloured by altitude. */
   function updatePath(a: Tracked, now: number) {
     const src = map.getSource<GeoJSONSource>(PATH_SOURCE)
-    if (!src) return
+    const trailSrc = map.getSource<GeoJSONSource>(TRAIL_SOURCE)
+    if (!src || !trailSrc) return
     const cur = shown(a, now)
+    const curAlt = a.alt === 'ground' ? 0 : (a.alt ?? 0)
     const seen = history.get(a.hex) ?? []
-    // OpenSky's track (when it has one) first, then positions this page has seen since then
+    // The saved track first, then positions this page has seen since then
     const after = track?.length ? track[track.length - 1][2] : 0
-    const flown: Array<[number, number]> = [
-      ...trackLine(),
-      ...seen.filter((p) => p[2] > after).map((p) => [p[0], p[1]] as [number, number]),
-      cur,
-    ]
-    const features: Feature[] = flown.length > 1 ? [line('flown', splitAtAntimeridian(flown))] : []
+    const body = trackLine()
+    const extra = seen.filter((p) => p[2] > after)
+    const key = `${a.hex}:${trackLineKey}:${body.length}:${extra.length}`
+    const last = (extra.length ? [extra[extra.length - 1][0], extra[extra.length - 1][1], extra[extra.length - 1][3]] : body[body.length - 1]) as
+      | [number, number, number]
+      | undefined
+    if (key !== trailKey) {
+      trailKey = key
+      const all = [...body, ...extra.map((p) => [p[0], p[1], p[3]] as [number, number, number])]
+      trailSrc.setData({ type: 'FeatureCollection', features: colouredSegments(all) })
+    }
+    // A short piece from the last known point to where the plane is drawn right now (moves every frame)
+    const features: Feature[] = []
+    if (last) {
+      for (const part of splitAtAntimeridian([[last[0], last[1]], cur])) {
+        features.push({ type: 'Feature', properties: { kind: 'flown', alt: Math.round((last[2] + curAlt) / 2) }, geometry: { type: 'LineString', coordinates: part } })
+      }
+    }
     // Real position data usually starts well after takeoff. If the route lookup is plausible for
     // this aircraft, join the origin airport to where the data starts with an ESTIMATED great
     // circle (dotted). Without a plausible route there is nothing to join to.
     const route = info?.route
     estimateDrawn = false
-    if (route && !routeMismatch(a, cur, route)) {
-      const start = flown[0]
-      if (distanceNm(route.origin, { lat: start[1], lon: start[0] }) > 8) {
-        features.push(line('estimate', greatCircle(route.origin, { lat: start[1], lon: start[0] })))
+    const first = body[0] ?? extra[0]
+    if (route && first && !routeMismatch(a, cur, route)) {
+      if (distanceNm(route.origin, { lat: first[1], lon: first[0] }) > 8) {
+        features.push(line('estimate', greatCircle(route.origin, { lat: first[1], lon: first[0] })))
         estimateDrawn = true
       }
     }
@@ -541,6 +592,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   function clearPath() {
     map.getSource<GeoJSONSource>(PATH_SOURCE)?.setData(EMPTY)
+    map.getSource<GeoJSONSource>(TRAIL_SOURCE)?.setData(EMPTY)
+    trailKey = ''
   }
 
   // ---- drawing: only the visible side of the globe ----
@@ -623,8 +676,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     infoState = 'idle'
     infoError = undefined
     track = undefined
-    typePhoto = undefined
-    typeRequested = false
+    commonsPhotos = []
+    photosRequested = false
     trackTakeoff = false
     estimateDrawn = false
     trackLineKey = ''
@@ -647,18 +700,21 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   }
 
   /** A photo of the aircraft's type from Wikipedia, used when there is no photo of this airframe. */
-  function requestTypePhoto() {
+  /** Photos from Wikimedia Commons: this exact aircraft (by registration), else one like it. */
+  function requestPhotos() {
     const hex = selected
     const ac = info?.aircraft
     const signal = detailAbort?.signal
-    if (!hex || !ac || !signal || typeRequested) return
-    const model = [ac.manufacturer, ac.type ?? ac.icaoType].filter(Boolean).join(' ')
-    if (model.length < 3) return
-    typeRequested = true
-    api<PhotoBody>(`/type-photo?name=${encodeURIComponent(model)}`, signal)
+    if (!hex || !ac || !signal || photosRequested) return
+    const reg = ac.registration ?? ''
+    const type = ac.type ?? ac.icaoType ?? ''
+    const airline = info?.route?.airline?.name ?? ac.owner ?? ''
+    if (!reg && !(type && airline)) return
+    photosRequested = true
+    api<PhotosBody>(`/photos?reg=${encodeURIComponent(reg)}&type=${encodeURIComponent(type)}&airline=${encodeURIComponent(airline)}`, signal)
       .then((p) => {
-        if (selected !== hex || !p.photo) return
-        typePhoto = { url: p.photo.url, page: p.photo.page }
+        if (selected !== hex || !Array.isArray(p.photos)) return
+        commonsPhotos = p.photos
         refreshUi()
       })
       .catch(() => undefined)
@@ -679,7 +735,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
         infoState = 'done'
         const cur = find(hex)
         if (cur) updatePath(cur, Date.now())
-        if (!body.aircraft?.photo && !body.aircraft?.photoThumb) requestTypePhoto()
+        requestPhotos()
       })
       .catch((e: unknown) => {
         if (isAbort(e) || selected !== hex) return
@@ -692,7 +748,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       .then((body) => {
         if (selected !== hex || !body.track || body.track.points.length < 2) return
         trackTakeoff = body.track.takeoff === true
-        track = body.track.points.map(([lat, lon, t]) => [lon, lat, t] as [number, number, number])
+        track = body.track.points.map(([lat, lon, t, alt]) => [lon, lat, t, alt ?? 0] as [number, number, number, number])
       })
       .catch(() => undefined) // without a track the line just starts from what this page has seen
       .finally(() => selected === hex && refreshUi())
@@ -814,7 +870,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       const h = history.get(t.hex) ?? []
       const last = h[h.length - 1]
       if (!last || Math.abs(last[0] - t.lon) + Math.abs(last[1] - t.lat) > 0.01) {
-        h.push([t.lon, t.lat, Math.floor(t.reportedAt / 1000)])
+        h.push([t.lon, t.lat, Math.floor(t.reportedAt / 1000), t.alt === 'ground' ? 0 : (t.alt ?? 0)])
         if (h.length > 1500) h.splice(0, h.length - 1500)
       }
       history.set(t.hex, h)
@@ -831,9 +887,12 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     lastAttemptAt = Date.now()
     refreshUi()
     try {
-      const body = await api<WorldBody>('/world', abort.signal)
+      const c = map.getCenter()
+      regionWide = map.getZoom() < WIDE_BELOW_ZOOM
+      const body = await api<WorldBody>(`/world?lat=${c.lat.toFixed(1)}&lon=${c.lng.toFixed(1)}${regionWide ? '&wide=1' : ''}`, abort.signal)
       if (!Array.isArray(body.rows)) throw new RequestError('Invalid flight data')
       applyWorld(body as WorldBody & { rows: WorldRow[] })
+      regionCenter = body.center
       if (body.error) {
         lastError = body.error.message
         backoff(body.error.retryAfter)
@@ -857,9 +916,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   async function loadStatus() {
     try {
       const res = await fetch(`${API}/status`, { signal: abort.signal })
-      const s = (await res.json()) as { pollMs?: number; authenticated?: boolean }
-      if (typeof s.pollMs === 'number' && s.pollMs >= 30_000) pollMs = s.pollMs
-      if (typeof s.authenticated === 'boolean') authenticated = s.authenticated
+      const s = (await res.json()) as { pollMs?: number }
+      if (typeof s.pollMs === 'number' && s.pollMs >= 10_000) pollMs = s.pollMs
     } catch {
       // the first real request reports the problem
     }
@@ -915,10 +973,22 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     tip.setLngLat(shown(a, Date.now())).setDOMContent(box).addTo(map)
   }
 
+  // The backup only covers an area: load a new one when the map has moved away from it
+  function refreshRegion() {
+    if (!regionCenter || !canFetch() || Date.now() - lastAttemptAt < 20_000) return
+    const c = map.getCenter()
+    const wide = map.getZoom() < WIDE_BELOW_ZOOM
+    if (wide !== regionWide || distanceNm({ lat: c.lat, lon: c.lng }, regionCenter) > (wide ? 350 : 90)) void fetchWorld()
+  }
+
   // Redraw shortly after the view settles so the newly visible side fills in
   const onMoveEnd = () => {
     window.clearTimeout(moveTimer)
-    moveTimer = window.setTimeout(() => enabled && draw(), 200)
+    moveTimer = window.setTimeout(() => {
+      if (!enabled) return
+      draw()
+      refreshRegion()
+    }, 200)
   }
 
   const onKey = (e: KeyboardEvent) => {
@@ -937,6 +1007,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   // Poll on schedule and keep the ages in the HUD current
   const clockTimer = window.setInterval(() => {
     if (canFetch() && Date.now() - lastAttemptAt >= pollMs) void fetchWorld()
+    else refreshRegion()
     refreshUi()
   }, 1000)
 
@@ -966,8 +1037,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       map.off('click', onClick)
       map.off('mousemove', onMouseMove)
       map.off('moveend', onMoveEnd)
-      for (const id of [RING_ID, ID, FLOWN_LAYER, ESTIMATE_LAYER]) if (map.getLayer(id)) map.removeLayer(id)
-      for (const id of [ID, PATH_SOURCE]) if (map.getSource(id)) map.removeSource(id)
+      for (const id of [RING_ID, ID, HEAD_LAYER, FLOWN_LAYER, ESTIMATE_LAYER]) if (map.getLayer(id)) map.removeLayer(id)
+      for (const id of [ID, PATH_SOURCE, TRAIL_SOURCE]) if (map.getSource(id)) map.removeSource(id)
     }
   }
 }

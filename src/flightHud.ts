@@ -133,8 +133,8 @@ export function createFlightHud(container: HTMLElement, h: HudHandlers): Hud {
   const msg = el('div', 'af-msg')
   const foot = el('div', 'af-foot')
   foot.append('Source: ')
-  const link = el('a', undefined, 'OpenSky')
-  link.href = 'https://opensky-network.org'
+  const link = el('a', undefined, 'adsb.lol')
+  link.href = 'https://adsb.lol'
   link.target = '_blank'
   link.rel = 'noreferrer'
   foot.append(link)
