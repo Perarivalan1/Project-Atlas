@@ -55,6 +55,7 @@ export function useGlobe() {
 
     const map = new maplibregl.Map({
       container: containerRef.current,
+      pixelRatio: Math.min(window.devicePixelRatio, 1.25), // fewer pixels to draw on sharp screens
       style: GLOBE_STYLE,
       center: GLOBE_DEFAULTS.center,
       zoom: GLOBE_DEFAULTS.zoom,
@@ -104,20 +105,25 @@ export function useGlobe() {
       }
     })
 
+    // The camera can move every frame; refresh the on-screen coordinates only a few times a second.
+    let viewTimer: number | undefined
+    const publishView = () => {
+      viewTimer = undefined
+      if (disposed) return
+      const center = map.getCenter()
+      setView({ lng: center.lng, lat: center.lat, zoom: map.getZoom(), bearing: map.getBearing() })
+    }
+
     map.on('move', () => {
       if (disposed) return
 
       const center = map.getCenter()
 
+      // the starfield reads this ref directly, so it stays smooth
       viewRef.current.lng = center.lng
       viewRef.current.lat = center.lat
 
-      setView({
-        lng: center.lng,
-        lat: center.lat,
-        zoom: map.getZoom(),
-        bearing: map.getBearing(),
-      })
+      viewTimer ??= window.setTimeout(publishView, 200)
     })
 
     // Any direct user interaction stops automatic rotation.
@@ -158,6 +164,7 @@ export function useGlobe() {
       disposed = true
 
       cancelAnimationFrame(raf)
+      window.clearTimeout(viewTimer)
 
       removeFlights?.()
 

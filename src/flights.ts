@@ -9,34 +9,14 @@ import { mountAirports, type Airport } from './flightAirports'
 import { createSkyView, type SkyFrame } from './flightSky'
 import { createAirportPanel, type AirportCardData, type BoardRow, type TrafficRow, type WeatherView } from './flightAirportPanel'
 import { createDetailPanel, type DetailData, type DetailStat } from './flightDetail'
-import { RAD, bearingDeg, clampLat, crossTrackNm, distanceNm, formatDuration, greatCircle, splitAtAntimeridian, wrapLon } from './flightGeo'
+import { RAD, bearingDeg, clampLat, crossTrackNm, distanceNm, formatDuration, wrapLon } from './flightGeo'
 import { createFlightHud, type Dot } from './flightHud'
 
 const API = '/api/flights'
 const ID = 'flights'
 const RING_ID = 'flights-selected'
 // Below this zoom the map shows a big part of the world, so 7 overlapping areas are loaded; above it just 1
-const WIDE_BELOW_ZOOM = 5
-const PATH_SOURCE = 'atlas-flight-path'
-const FLOWN_LAYER = 'atlas-flight-flown'
-const HEAD_LAYER = 'atlas-flight-head'
-const TRAIL_SOURCE = 'atlas-flight-trail'
-
-// Track colour by altitude in feet (like adsb.lol): low = orange, then yellow, green, cyan, blue, purple
-const ALT_STOPS: Array<[number, string]> = [
-  [0, '#ff5a1f'],
-  [1000, '#ff9500'],
-  [2500, '#ffd60a'],
-  [5000, '#a6e22e'],
-  [8000, '#2ee66b'],
-  [12000, '#1de9d0'],
-  [20000, '#18b4ff'],
-  [30000, '#6a6bff'],
-  [40000, '#e040fb'],
-]
-const ALT_COLOR = ['interpolate', ['linear'], ['get', 'alt'], ...ALT_STOPS.flat()] as unknown as ExpressionSpecification
-const ESTIMATE_LAYER = 'atlas-flight-estimate'
-
+const WIDE_BELOW_ZOOM = 7
 const MAX_POSITION_AGE_S = 180 // ignore reports that were already old when received
 const KEEP_MS = 10 * 60_000 // stop drawing data older than this
 const BLEND_MS = 2000 // glide from the old estimate to a fresh report instead of jumping
@@ -303,19 +283,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   let commonsPhotos: Array<{ url: string; page: string; credit: string; kind: 'exact' | 'similar' }> = []
   let photosRequested = false
   let trackTakeoff = false
-  let estimateDrawn = false
-  let trackLineKey = ''
-  let trackLineCache: Array<[number, number, number]> = []
   let trailKey = ''
   let trailPts: Array<[number, number, number]> = [] // the drawn path [lon, lat, altitude ft], also used by the 3D view
-  // The 3D view stays on for the next aircraft too, until it is closed
-  const WANTS_3D_KEY = 'atlas-3d-view'
-  let wants3d = false
-  try {
-    wants3d = localStorage.getItem(WANTS_3D_KEY) === '1'
-  } catch {
-    // storage can be blocked: the view then simply starts closed
-  }
   // Selected airport (card with weather, nearby traffic, board, runways)
   let airportSel: Airport | undefined
   let airportAbort: AbortController | undefined
@@ -334,27 +303,6 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   // ---- map layers ----
   // Path and airport markers first, so aircraft icons are drawn on top of them.
   const airports = mountAirports(map)
-  map.addSource(PATH_SOURCE, { type: 'geojson', data: EMPTY })
-  map.addLayer({
-    id: ESTIMATE_LAYER,
-    type: 'line',
-    source: PATH_SOURCE,
-    filter: ['==', ['get', 'kind'], 'estimate'],
-    layout: { 'line-cap': 'round', 'line-join': 'round' },
-    paint: { 'line-color': '#55c8ff', 'line-width': 1.8, 'line-opacity': 0.6, 'line-dasharray': [1, 2.2] },
-  })
-  map.addSource(TRAIL_SOURCE, { type: 'geojson', data: EMPTY })
-  const trailPaint = { 'line-color': ALT_COLOR, 'line-width': 3, 'line-opacity': 1 }
-  map.addLayer({ id: FLOWN_LAYER, type: 'line', source: TRAIL_SOURCE, layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: trailPaint })
-  map.addLayer({
-    id: HEAD_LAYER,
-    type: 'line',
-    source: PATH_SOURCE,
-    filter: ['==', ['get', 'kind'], 'flown'],
-    layout: { 'line-cap': 'round', 'line-join': 'round' },
-    paint: trailPaint,
-  })
-
   for (const category of Object.keys(ICONS) as AircraftCategory[]) {
     const imageId = ICONS[category]
     if (!map.hasImage(imageId)) map.addImage(imageId, aircraftIcon(category), { pixelRatio: 2, sdf: true })
@@ -420,7 +368,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     filter: ['==', ['get', 'selected'], true],
     paint: { 'circle-radius': 17, 'circle-color': 'rgba(0,0,0,0)', 'circle-stroke-color': '#4cc9f0', 'circle-stroke-width': 1.5 },
   })
-  const layers = [ESTIMATE_LAYER, FLOWN_LAYER, HEAD_LAYER, ID, RING_ID]
+  const layers = [ID, RING_ID]
 
   const tip = new Popup({ closeButton: false, closeOnClick: false, offset: 14, className: 'atlas-flight-tip' })
 
@@ -440,8 +388,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   }
 
   // ---- selected-flight details panel ----
-  const detail = createDetailPanel(map.getContainer(), () => select(undefined), () => undefined, () => openImmersive())
-  const immersive = createSkyView(map, () => immersiveFrame(), () => closeImmersive())
+  const detail = createDetailPanel(map.getContainer(), () => select(undefined))
+  const immersive = createSkyView(map, () => immersiveFrame(), () => traffic3d())
   const airportPanel = createAirportPanel(map.getContainer(), () => selectAirport(undefined), (hex) => select(hex))
 
   // ---- airport card ----
@@ -654,29 +602,34 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   }
 
   // ---- 3D view ----
-  let pathAt = 0
 
-  function openImmersive() {
-    if (!selected) return
-    wants3d = true
-    try {
-      localStorage.setItem(WANTS_3D_KEY, '1')
-    } catch {
-      // not saved
+  // Close up, the nearest aircraft on screen are drawn as 3D models instead of flat icons
+  let holo = new Set<string>()
+  function pickHolograms(now: number) {
+    holo = new Set()
+    if (map.getZoom() < 9) return
+    const c = map.getCenter()
+    const { clientWidth: w, clientHeight: h } = map.getContainer()
+    const near: Array<[string, number]> = []
+    for (const a of everything()) {
+      if (a.hex === selected || a.alt === 'ground' || now - a.reportedAt > KEEP_MS) continue
+      const p = shown(a, now)
+      if (distanceNm({ lat: c.lat, lon: c.lng }, { lat: p[1], lon: p[0] }) > 120) continue
+      const q = map.project(p)
+      if (q.x > -60 && q.x < w + 60 && q.y > -60 && q.y < h + 60) near.push([a.hex, Math.hypot(q.x - w / 2, q.y - h / 2)])
     }
-    const a = find(selected)
-    if (a) updatePath(a, Date.now())
-    immersive.start()
+    holo = new Set(near.sort((x, y) => x[1] - y[1]).slice(0, 12).map((n) => n[0]))
   }
 
-  function closeImmersive() {
-    wants3d = false
-    try {
-      localStorage.setItem(WANTS_3D_KEY, '0')
-    } catch {
-      // not saved
-    }
-    immersive.stop()
+  function traffic3d() {
+    if (!enabled || map.getZoom() < 9) return []
+    const now = Date.now()
+    return [...holo].flatMap((hex) => {
+      const a = hex === selected ? undefined : find(hex)
+      if (!a) return []
+      const [lon, lat] = shown(a, now)
+      return [{ hex, lat, lon, altFt: a.alt === 'ground' ? 0 : (a.alt ?? 0), headingDeg: a.track ?? 0 }]
+    })
   }
 
   function immersiveFrame(): SkyFrame | null {
@@ -684,17 +637,13 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     if (!a) return null
     const now = Date.now()
     const pos = shown(a, now)
-    if (now - pathAt > 1000) {
-      pathAt = now
-      updatePath(a, now) // keeps the path up to date even when the map is zoomed far out
-    }
+    updatePath(a)
     return {
       hex: a.hex,
       lat: pos[1],
       lon: pos[0],
       altFt: a.alt === 'ground' ? 0 : (a.alt ?? 0),
       headingDeg: a.track ?? 0,
-      silhouette: AIRCRAFT_PATHS[a.category],
       trailKey: `${a.hex}:${trailKey}`,
       trail: trailPts,
     }
@@ -800,7 +749,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       silhouette: AIRCRAFT_PATHS[a.category],
       ...routeBlock,
       stats,
-      ...(estimateDrawn ? { note: 'The dotted line is an estimate' } : {}),
+      ...(!trackTakeoff ? { note: 'Path shows recorded positions only; the takeoff part is not available' } : {}),
       footer: `Source: ${sources.join(' · ')}`,
     }
   }
@@ -829,86 +778,58 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   }
 
   // ---- flight path of the selected aircraft ----
-  const line = (kind: string, parts: Array<Array<[number, number]>>): Feature => ({
-    type: 'Feature',
-    properties: { kind },
-    geometry: { type: 'MultiLineString', coordinates: parts },
-  })
-
-  /**
-   * The saved track as a drawable line. When it begins at takeoff, the start is drawn along the
-   * runway of the airport it left from (an approximation: only the runway's position is real).
-   */
-  function trackLine(): Array<[number, number, number]> {
-    const key = `${track?.length ?? 0}:${trackTakeoff}`
-    if (key === trackLineKey) return trackLineCache
-    trackLineKey = key
-    const pts = (track ?? []).map(([lon, lat, , alt]) => [lon, lat, alt] as [number, number, number])
-    trackLineCache = (trackTakeoff ? airports.takeoffOnRunway(pts) : undefined) ?? pts
-    return trackLineCache
-  }
-
-  /** Cuts a list of [lon, lat, alt] into short pieces, each with its own altitude, for the coloured trail. */
-  function colouredSegments(pts: Array<[number, number, number]>): Feature[] {
-    const out: Feature[] = []
-    for (let i = 1; i < pts.length; i++) {
-      const a = pts[i - 1]
-      const b = pts[i]
-      const alt = Math.round((a[2] + b[2]) / 2)
-      for (const part of splitAtAntimeridian([[a[0], a[1]], [b[0], b[1]]])) {
-        out.push({ type: 'Feature', properties: { alt }, geometry: { type: 'LineString', coordinates: part } })
+  /** Drops reports that make the line jump or double back, and any that lie ahead of the drawn aircraft. */
+  function cleanPath(points: Array<[number, number, number, number]>, a: Tracked) {
+    const at = (p: [number, number, number, number]) => ({ lon: p[0], lat: p[1] })
+    const turn = (x: number, y: number) => Math.abs(((x - y + 540) % 360) - 180)
+    let out: typeof points = []
+    for (const p of [...points].sort((x, y) => x[2] - y[2])) {
+      const last = out[out.length - 1]
+      if (last) {
+        const d = distanceNm(at(last), at(p))
+        if (d < 0.3 || d > (Math.max(30, p[2] - last[2]) / 3600) * 800) continue // repeat, or faster than any airliner
       }
+      out.push(p)
+    }
+    // The saved track and live reports can disagree slightly on time or place, which draws zigzags.
+    // Remove short out-and-back spikes until none are left; real turns are gradual or much longer.
+    for (let pass = 0; pass < 5; pass++) {
+      const next: typeof points = []
+      for (let i = 0; i < out.length; i++) {
+        const before = next[next.length - 1]
+        const p = out[i]
+        const after = out[i + 1]
+        if (before && after) {
+          const short = Math.min(distanceNm(at(before), at(p)), distanceNm(at(p), at(after))) < 6
+          if (short && turn(bearingDeg(at(before), at(p)), bearingDeg(at(p), at(after))) > 100) continue
+        }
+        next.push(p)
+      }
+      if (next.length === out.length) break
+      out = next
+    }
+    const [lon, lat] = shown(a, Date.now())
+    const here = { lat, lon }
+    while (out.length && a.track !== undefined) {
+      const end = at(out[out.length - 1])
+      if (distanceNm(here, end) > 40 || turn(a.track, bearingDeg(here, end)) > 90) break
+      out.pop()
     }
     return out
   }
 
-  /** The line from where the aircraft started to its current position, coloured by altitude. */
-  function updatePath(a: Tracked, now: number) {
-    const src = map.getSource<GeoJSONSource>(PATH_SOURCE)
-    const trailSrc = map.getSource<GeoJSONSource>(TRAIL_SOURCE)
-    if (!src || !trailSrc) return
-    const cur = shown(a, now)
-    const curAlt = a.alt === 'ground' ? 0 : (a.alt ?? 0)
-    const seen = history.get(a.hex) ?? []
-    // The saved track first, then positions this page has seen since then
-    const after = track?.length ? track[track.length - 1][2] : 0
-    const body = trackLine()
-    const extra = seen.filter((p) => p[2] > after)
-    const key = `${a.hex}:${trackLineKey}:${body.length}:${extra.length}`
-    const last = (extra.length ? [extra[extra.length - 1][0], extra[extra.length - 1][1], extra[extra.length - 1][3]] : body[body.length - 1]) as
-      | [number, number, number]
-      | undefined
-    if (key !== trailKey) {
-      trailKey = key
-      const all = [...body, ...extra.map((p) => [p[0], p[1], p[3]] as [number, number, number])]
-      trailPts = all
-      trailSrc.setData({ type: 'FeatureCollection', features: colouredSegments(all) })
-    }
-    // A short piece from the last known point to where the plane is drawn right now (moves every frame)
-    const features: Feature[] = []
-    if (last) {
-      for (const part of splitAtAntimeridian([[last[0], last[1]], cur])) {
-        features.push({ type: 'Feature', properties: { kind: 'flown', alt: Math.round((last[2] + curAlt) / 2) }, geometry: { type: 'LineString', coordinates: part } })
-      }
-    }
-    // Real position data usually starts well after takeoff. If the route lookup is plausible for
-    // this aircraft, join the origin airport to where the data starts with an ESTIMATED great
-    // circle (dotted). Without a plausible route there is nothing to join to.
-    const route = info?.route
-    estimateDrawn = false
-    const first = body[0] ?? extra[0]
-    if (route && first && !routeMismatch(a, cur, route)) {
-      if (distanceNm(route.origin, { lat: first[1], lon: first[0] }) > 8) {
-        features.push(line('estimate', greatCircle(route.origin, { lat: first[1], lon: first[0] })))
-        estimateDrawn = true
-      }
-    }
-    src.setData({ type: 'FeatureCollection', features })
+  /** Real reported positions only: the saved track, then what this page has received since. */
+  function updatePath(a: Tracked) {
+    const saved = track ?? []
+    const after = saved.length ? saved[saved.length - 1][2] : 0
+    const newer = (history.get(a.hex) ?? []).filter((p) => p[2] > after)
+    const key = `${a.hex}:${saved.length}:${saved[saved.length - 1]?.[2] ?? 0}:${newer.length}`
+    if (key === trailKey) return
+    trailKey = key
+    trailPts = cleanPath([...saved, ...newer], a).map((p) => [p[0], p[1], p[3]] as [number, number, number])
   }
 
   function clearPath() {
-    map.getSource<GeoJSONSource>(PATH_SOURCE)?.setData(EMPTY)
-    map.getSource<GeoJSONSource>(TRAIL_SOURCE)?.setData(EMPTY)
     trailKey = ''
     trailPts = []
   }
@@ -916,7 +837,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   // ---- drawing: only the visible side of the globe ----
   function visibleRadiusDeg(): number {
     const z = map.getZoom()
-    if (z < 3) return 100 // whole near hemisphere plus a margin for the auto-rotation
+    if (z < 3) return 100
+    if (immersive.isActive) return z < 10 ? 45 : 8 // whole near hemisphere plus a margin for the auto-rotation
     const el = map.getContainer()
     const halfDiagonalPx = Math.hypot(el.clientWidth, el.clientHeight) / 2
     const degPerPx = 360 / (512 * 2 ** z)
@@ -936,6 +858,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     const cz = Math.sin(cLat)
     const minDot = Math.cos(visibleRadiusDeg() * RAD)
     const features: Feature[] = []
+    pickHolograms(now)
     for (const a of everything()) {
       if (now - a.reportedAt > KEEP_MS) continue
       const p = shown(a, now)
@@ -945,7 +868,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       // dot product of the aircraft's and the view centre's position vectors: > 0 means the near side
       const facing = cl * Math.cos(lon) * cx + cl * Math.sin(lon) * cy + Math.sin(lat) * cz
       if (a.hex === selected) continue // drawn as a marker, see markerLoop
-      if (facing < minDot) continue
+      if (facing < minDot || holo.has(a.hex)) continue
       features.push({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: p },
@@ -963,7 +886,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     src.setData({ type: 'FeatureCollection', features })
 
     const sel = find(selected)
-    if (sel) updatePath(sel, now)
+    if (sel) updatePath(sel)
     // keep the hover tooltip attached to its moving aircraft
     const hovered = find(hoverHex)
     if (hovered && tip.isOpen()) tip.setLngLat(shown(hovered, now))
@@ -974,6 +897,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   // instead of jumping.
   function nextDrawDelay(): number {
     const zoom = map.getZoom()
+    if (immersive.isActive) return 300
     if (zoom >= SMOOTH_ZOOM && shownCount <= SMOOTH_MAX_AIRCRAFT) return SMOOTH_FRAME_MS
     const pxPerDegree = (512 * 2 ** zoom) / 360
     return Math.round(Math.min(5000, Math.max(500, (1.5 / (0.064 * pxPerDegree)) * 1000)))
@@ -981,7 +905,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   function loop() {
     if (stopped) return
-    if (!document.hidden && enabled && !immersive.isActive) draw()
+    if (!document.hidden && enabled) draw()
     drawTimer = window.setTimeout(loop, nextDrawDelay())
   }
 
@@ -996,8 +920,6 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     commonsPhotos = []
     photosRequested = false
     trackTakeoff = false
-    estimateDrawn = false
-    trackLineKey = ''
     clearPath()
   }
 
@@ -1051,7 +973,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
         info = body
         infoState = 'done'
         const cur = find(hex)
-        if (cur) updatePath(cur, Date.now())
+        if (cur) updatePath(cur)
         requestPhotos()
       })
       .catch((e: unknown) => {
@@ -1061,14 +983,27 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       })
       .finally(() => selected === hex && refreshUi())
 
-    api<TrackBody>(`/track/${hex}`, signal)
+    const loadTrack = () => api<TrackBody>(`/track/${hex}`, signal)
       .then((body) => {
         if (selected !== hex || !body.track || body.track.points.length < 2) return
         trackTakeoff = body.track.takeoff === true
         track = body.track.points.map(([lat, lon, t, alt]) => [lon, lat, t, alt ?? 0] as [number, number, number, number])
+        const newest = track[track.length - 1]
+        const a = find(hex)
+        if (a && newest[2] * 1000 > a.reportedAt + 2000) {
+          const now = Date.now()
+          const [ox, oy] = shown(a, now)
+          Object.assign(a, { lon: newest[0], lat: newest[1], reportedAt: newest[2] * 1000, bAt: 0 })
+          if (a.alt !== 'ground') a.alt = newest[3]
+          const [nx, ny] = dead(a, now)
+          Object.assign(a, { bx: wrapLon(ox - nx), by: oy - ny, bAt: now }) // glide, don't jump
+        }
       })
       .catch(() => undefined) // without a track the line just starts from what this page has seen
       .finally(() => selected === hex && refreshUi())
+    void loadTrack()
+    const again = window.setInterval(() => void loadTrack(), 60_000)
+    signal.addEventListener('abort', () => window.clearInterval(again))
   }
 
   function makeMarkerElement(category: AircraftCategory): HTMLElement {
@@ -1099,7 +1034,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
         .addTo(map)
     }
     marker.setLngLat(shown(a, Date.now())).setRotation(a.track ?? 0)
-    marker.getElement().style.visibility = immersive.isActive ? 'hidden' : ''
+    marker.getElement().style.visibility = immersive.showsSelected ? 'hidden' : ''
     markerFrame = requestAnimationFrame(markerLoop)
   }
 
@@ -1110,17 +1045,14 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     if (!hex) {
       extra = undefined
       resetDetails()
-      immersive.stop() // keeps wants3d, so the next aircraft opens in 3D again
+      immersive.stop()
     } else {
-      const picked = find(hex)
-      if (picked) {
-        // A moderate close-up; the user can still pan/zoom freely after selection.
-        map.flyTo({ center: shown(picked, Date.now()), zoom: Math.max(map.getZoom(), 5.5), duration: 1250, essential: true })
-      }
       loadDetails(hex)
+      immersive.start() // flies in to the hologram
       markerFrame = requestAnimationFrame(markerLoop)
-      if (wants3d) immersive.start()
     }
+    // other flights stay visible around the selected one, just fainter
+    map.setPaintProperty(ID, 'icon-opacity', hex ? ['case', ['get', 'stale'], 0.3, 0.5] : ['case', ['get', 'stale'], 0.48, 1])
     refreshUi()
     draw()
   }
@@ -1199,6 +1131,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       history.set(t.hex, h)
       next.set(t.hex, t)
     }
+    // a narrower or partial load must not wipe flights already on the map: keep them until they age out
+    for (const [hex, old] of aircraft) if (!next.has(hex) && now - old.reportedAt < KEEP_MS) next.set(hex, old)
     for (const hex of history.keys()) if (!next.has(hex) && hex !== selected) history.delete(hex)
     aircraft = next
     extra = selected && !next.has(selected) ? previous : undefined
@@ -1290,7 +1224,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   const onClick = (e: { point: { x: number; y: number } }) => {
     if (immersive.consumeDrag()) return
-    const hex = hitAt(e.point)
+    const hex = immersive.hit(e.point) ?? hitAt(e.point)
     if (hex) return select(hex)
     // the selected plane is a marker, not in the layer: a click on it must not deselect it
     const sel = find(selected)
@@ -1303,15 +1237,17 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       select(undefined)
       return selectAirport(ap, map.getZoom() < 8)
     }
+    if (immersive.isActive) return // the hologram closes with × or Esc, not a stray click
     select(undefined)
     selectAirport(undefined)
   }
 
-  const onMouseMove = (e: { point: { x: number; y: number } }) => {
+  const onMouseMove = (e: { point: { x: number; y: number }; originalEvent: MouseEvent }) => {
+    if (e.originalEvent.buttons) return
     const t = performance.now()
     if (t - lastHover < 50) return
     lastHover = t
-    hoverHex = hitAt(e.point)
+    hoverHex = immersive.hit(e.point) ?? hitAt(e.point)
     const a = find(hoverHex)
     map.getCanvas().style.cursor = a ? 'pointer' : ''
     if (!a) return void tip.remove()
@@ -1347,7 +1283,6 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   const onKey = (e: KeyboardEvent) => {
     if (e.key === 'Escape') {
-      if (immersive.isActive) return closeImmersive()
       if (selected) select(undefined)
       if (airportSel) selectAirport(undefined)
     }
@@ -1399,8 +1334,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       map.off('click', onClick)
       map.off('mousemove', onMouseMove)
       map.off('moveend', onMoveEnd)
-      for (const id of [RING_ID, ID, HEAD_LAYER, FLOWN_LAYER, ESTIMATE_LAYER]) if (map.getLayer(id)) map.removeLayer(id)
-      for (const id of [ID, PATH_SOURCE, TRAIL_SOURCE]) if (map.getSource(id)) map.removeSource(id)
+      for (const id of [RING_ID, ID]) if (map.getLayer(id)) map.removeLayer(id)
+      for (const id of [ID]) if (map.getSource(id)) map.removeSource(id)
     }
   }
 }
