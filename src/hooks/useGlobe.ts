@@ -61,6 +61,7 @@ export function useGlobe() {
       zoom: GLOBE_DEFAULTS.zoom,
       minZoom: GLOBE_DEFAULTS.minZoom,
       maxZoom: GLOBE_DEFAULTS.maxZoom,
+      maxPitch: 85, // tilt low enough to see aircraft from the side and from underneath
       attributionControl: { compact: true },
       pitchWithRotate: true,
       dragRotate: true,
@@ -137,13 +138,14 @@ export function useGlobe() {
     const tick = (now: number) => {
       if (disposed) return
 
-      const dt = (now - last) / 1000
+      const dt = Math.min((now - last) / 1000, 0.1) // no jump after a hidden tab
       last = now
 
       if (
         rotatingRef.current &&
         map.getZoom() < 4 &&
-        !map.isMoving()
+        !map.isMoving() &&
+        !map.getLayer('atlas-hologram') // a flight is selected
       ) {
         const center = map.getCenter()
 

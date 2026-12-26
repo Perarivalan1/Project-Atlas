@@ -38,7 +38,7 @@ const CSS = `
   display:flex;flex-direction:column;gap:8px;font:12px/1.45 system-ui,-apple-system,sans-serif;color:#aab4c0}
 .atlas-flights *{box-sizing:border-box}
 .atlas-flights .af-card{background:rgba(7,11,17,.86);border:1px solid rgba(255,255,255,.08);border-radius:10px;
-  padding:10px 12px;backdrop-filter:blur(8px)}
+  padding:10px 12px}
 .atlas-flights .af-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .atlas-flights .af-title{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:#e6edf3}
 .atlas-flights .af-status{display:flex;align-items:center;gap:7px;margin-top:8px;color:#cbd5e1}
@@ -71,6 +71,9 @@ const CSS = `
 .atlas-flight-tip .maplibregl-popup-content{background:rgba(7,11,17,.92);color:#dbe4ee;border:1px solid rgba(255,255,255,.1);
   border-radius:6px;padding:6px 9px;font:12px/1.4 system-ui,sans-serif;white-space:pre-line;pointer-events:none}
 .atlas-flight-tip .maplibregl-popup-tip{display:none}
+@media(max-width:600px){.atlas-flights{left:8px;bottom:8px;width:min(230px,calc(100vw - 16px))}
+  .atlas-flights .af-card{padding:8px 10px}.atlas-flights .af-meta,.atlas-flights .af-note{display:none}
+  .atlas-flights input{font-size:16px;height:36px}}
 `
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {

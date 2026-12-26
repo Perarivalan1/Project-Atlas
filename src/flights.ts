@@ -7,6 +7,8 @@ import type { Feature, FeatureCollection } from 'geojson'
 import { Marker, Popup, type ExpressionSpecification, type GeoJSONSource, type Map as MapLibreMap } from 'maplibre-gl'
 import { mountAirports, type Airport } from './flightAirports'
 import { createSkyView, type SkyFrame } from './flightSky'
+import { createFleetView, type FleetPlane } from './flightFleet'
+import { createFollow2d } from './flightFollow2d'
 import { createAirportPanel, type AirportCardData, type BoardRow, type TrafficRow, type WeatherView } from './flightAirportPanel'
 import { createDetailPanel, type DetailData, type DetailStat } from './flightDetail'
 import { RAD, bearingDeg, clampLat, crossTrackNm, distanceNm, formatDuration, wrapLon } from './flightGeo'
@@ -21,6 +23,7 @@ const MAX_POSITION_AGE_S = 180 // ignore reports that were already old when rece
 const KEEP_MS = 10 * 60_000 // stop drawing data older than this
 const BLEND_MS = 2000 // glide from the old estimate to a fresh report instead of jumping
 const MAX_BACKOFF_MS = 15 * 60_000
+const NEAR_NM = 30 // how close another aircraft must be to appear beside the locked one
 const SMOOTH_ZOOM = 6 // from this zoom on (and with few aircraft in view) icons are redrawn ~30 times a second
 const SMOOTH_MAX_AIRCRAFT = 600
 const SMOOTH_FRAME_MS = 100
@@ -307,6 +310,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     const imageId = ICONS[category]
     if (!map.hasImage(imageId)) map.addImage(imageId, aircraftIcon(category), { pixelRatio: 2, sdf: true })
   }
+  let dim = '2d' as '2d' | '3d' // the site always opens in 2D
   map.addSource(ID, {
     type: 'geojson',
     data: EMPTY,
@@ -356,7 +360,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
           '#9aa8b6',
         ],
       ],
-      'icon-opacity': ['case', ['get', 'stale'], 0.48, 1],
+      'icon-opacity': dim === '3d' ? 0 : ['case', ['get', 'stale'], 0.48, 1],
       'icon-halo-color': ['case', ['get', 'selected'], '#e040fb', '#020a14'],
       'icon-halo-width': ['case', ['get', 'selected'], 2.4, 1.6],
     },
@@ -389,7 +393,35 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   // ---- selected-flight details panel ----
   const detail = createDetailPanel(map.getContainer(), () => select(undefined))
-  const immersive = createSkyView(map, () => immersiveFrame(), () => traffic3d())
+  const immersive = createSkyView(map, () => immersiveFrame())
+  let fleetList: FleetPlane[] = []
+  const fleet = createFleetView(map, () => fleetList)
+  const follow = createFollow2d(map, () => immersiveFrame())
+  const dimBar = document.createElement('div')
+  dimBar.style.cssText = 'position:absolute;top:16px;left:50%;transform:translateX(-50%);z-index:7;display:flex;gap:4px;padding:4px;border-radius:99px;background:rgba(7,11,17,.9);border:1px solid #232d38'
+  const dimButtons = (['2d', '3d'] as const).map((id) => {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.textContent = id.toUpperCase()
+    b.style.cssText = 'border:0;border-radius:99px;padding:6px 18px;color:#dbe4ee;font:600 12px system-ui,sans-serif;cursor:pointer'
+    b.onclick = () => setDim(id)
+    dimBar.append(b)
+    return b
+  })
+  const paintDim = () =>
+    dimButtons.forEach((b, i) => {
+      const on = (i === 0 ? '2d' : '3d') === dim
+      b.style.background = on ? '#14506b' : 'transparent'
+      b.setAttribute('aria-pressed', String(on))
+    })
+  paintDim()
+  map.getContainer().append(dimBar)
+  function setDim(next: '2d' | '3d') {
+    if (next === dim) return
+    dim = next
+    paintDim()
+    select(selected) // restart the selection in the new mode
+  }
   const airportPanel = createAirportPanel(map.getContainer(), () => selectAirport(undefined), (hex) => select(hex))
 
   // ---- airport card ----
@@ -603,35 +635,6 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   // ---- 3D view ----
 
-  // Close up, the nearest aircraft on screen are drawn as 3D models instead of flat icons
-  let holo = new Set<string>()
-  function pickHolograms(now: number) {
-    holo = new Set()
-    if (map.getZoom() < 9) return
-    const c = map.getCenter()
-    const { clientWidth: w, clientHeight: h } = map.getContainer()
-    const near: Array<[string, number]> = []
-    for (const a of everything()) {
-      if (a.hex === selected || a.alt === 'ground' || now - a.reportedAt > KEEP_MS) continue
-      const p = shown(a, now)
-      if (distanceNm({ lat: c.lat, lon: c.lng }, { lat: p[1], lon: p[0] }) > 120) continue
-      const q = map.project(p)
-      if (q.x > -60 && q.x < w + 60 && q.y > -60 && q.y < h + 60) near.push([a.hex, Math.hypot(q.x - w / 2, q.y - h / 2)])
-    }
-    holo = new Set(near.sort((x, y) => x[1] - y[1]).slice(0, 12).map((n) => n[0]))
-  }
-
-  function traffic3d() {
-    if (!enabled || map.getZoom() < 9) return []
-    const now = Date.now()
-    return [...holo].flatMap((hex) => {
-      const a = hex === selected ? undefined : find(hex)
-      if (!a) return []
-      const [lon, lat] = shown(a, now)
-      return [{ hex, lat, lon, altFt: a.alt === 'ground' ? 0 : (a.alt ?? 0), headingDeg: a.track ?? 0 }]
-    })
-  }
-
   function immersiveFrame(): SkyFrame | null {
     const a = find(selected)
     if (!a) return null
@@ -644,6 +647,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       lon: pos[0],
       altFt: a.alt === 'ground' ? 0 : (a.alt ?? 0),
       headingDeg: a.track ?? 0,
+      gsKt: a.gs ?? 0,
+      vrFpm: a.vr ?? 0,
       trailKey: `${a.hex}:${trailKey}`,
       trail: trailPts,
     }
@@ -838,7 +843,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   function visibleRadiusDeg(): number {
     const z = map.getZoom()
     if (z < 3) return 100
-    if (immersive.isActive) return z < 10 ? 45 : 8 // whole near hemisphere plus a margin for the auto-rotation
+    if (immersive.isActive) return z < 8 ? 45 : 8 // whole near hemisphere plus a margin for the auto-rotation
     const el = map.getContainer()
     const halfDiagonalPx = Math.hypot(el.clientWidth, el.clientHeight) / 2
     const degPerPx = 360 / (512 * 2 ** z)
@@ -858,7 +863,10 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     const cz = Math.sin(cLat)
     const minDot = Math.cos(visibleRadiusDeg() * RAD)
     const features: Feature[] = []
-    pickHolograms(now)
+    const models: FleetPlane[] = []
+    // beside a locked 3D flight, only aircraft this close to it are shown
+    const locked = immersive.isActive ? find(selected) : undefined
+    const at = locked ? shown(locked, now) : undefined
     for (const a of everything()) {
       if (now - a.reportedAt > KEEP_MS) continue
       const p = shown(a, now)
@@ -868,7 +876,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       // dot product of the aircraft's and the view centre's position vectors: > 0 means the near side
       const facing = cl * Math.cos(lon) * cx + cl * Math.sin(lon) * cy + Math.sin(lat) * cz
       if (a.hex === selected) continue // drawn as a marker, see markerLoop
-      if (facing < minDot || holo.has(a.hex)) continue
+      if (facing < minDot) continue
+      if (dim === '3d' && enabled && (!at || distanceNm({ lat: at[1], lon: at[0] }, { lat: p[1], lon: p[0] }) <= NEAR_NM)) models.push({ hex: a.hex, lon: p[0], lat: p[1], altFt: typeof a.alt === 'number' ? a.alt : 0, headingDeg: a.track ?? 0 })
       features.push({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: p },
@@ -883,6 +892,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       })
     }
     shownCount = features.length
+    fleetList = models
+    map.triggerRepaint()
     src.setData({ type: 'FeatureCollection', features })
 
     const sel = find(selected)
@@ -897,8 +908,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   // instead of jumping.
   function nextDrawDelay(): number {
     const zoom = map.getZoom()
-    if (immersive.isActive) return 300
-    if (zoom >= SMOOTH_ZOOM && shownCount <= SMOOTH_MAX_AIRCRAFT) return SMOOTH_FRAME_MS
+    if (immersive.isActive) return 500 // redrawing every other aircraft is costly while the camera moves
+    if (zoom >= SMOOTH_ZOOM && shownCount <= SMOOTH_MAX_AIRCRAFT) return dim === '3d' ? 250 : SMOOTH_FRAME_MS
     const pxPerDegree = (512 * 2 ** zoom) / 360
     return Math.round(Math.min(5000, Math.max(500, (1.5 / (0.064 * pxPerDegree)) * 1000)))
   }
@@ -1022,7 +1033,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   function markerLoop() {
     const a = find(selected)
-    if (stopped || !selected || !a || !enabled) {
+    if (stopped || !selected || !a || !enabled || immersive.isActive) {
       stopMarker()
       return
     }
@@ -1034,7 +1045,6 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
         .addTo(map)
     }
     marker.setLngLat(shown(a, Date.now())).setRotation(a.track ?? 0)
-    marker.getElement().style.visibility = immersive.showsSelected ? 'hidden' : ''
     markerFrame = requestAnimationFrame(markerLoop)
   }
 
@@ -1046,13 +1056,20 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       extra = undefined
       resetDetails()
       immersive.stop()
+      follow.stop()
     } else {
       loadDetails(hex)
-      immersive.start() // flies in to the hologram
-      markerFrame = requestAnimationFrame(markerLoop)
+      follow.stop()
+      if (dim === '3d') immersive.start() // flies in to the hologram
+      else {
+        immersive.stop()
+        follow.start()
+      }
+      if (!immersive.isActive) markerFrame = requestAnimationFrame(markerLoop)
     }
     // other flights stay visible around the selected one, just fainter
-    map.setPaintProperty(ID, 'icon-opacity', hex ? ['case', ['get', 'stale'], 0.3, 0.5] : ['case', ['get', 'stale'], 0.48, 1])
+    // in 3D the models replace the icons
+    map.setPaintProperty(ID, 'icon-opacity', dim === '3d' ? 0 : hex ? ['case', ['get', 'stale'], 0.3, 0.5] : ['case', ['get', 'stale'], 0.48, 1])
     refreshUi()
     draw()
   }
@@ -1223,8 +1240,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   }
 
   const onClick = (e: { point: { x: number; y: number } }) => {
-    if (immersive.consumeDrag()) return
-    const hex = immersive.hit(e.point) ?? hitAt(e.point)
+    if (immersive.consumeDrag() || follow.consumeDrag()) return
+    const hex = dim === '3d' ? fleet.hit(e.point) : hitAt(e.point)
     if (hex) return select(hex)
     // the selected plane is a marker, not in the layer: a click on it must not deselect it
     const sel = find(selected)
@@ -1237,7 +1254,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       select(undefined)
       return selectAirport(ap, map.getZoom() < 8)
     }
-    if (immersive.isActive) return // the hologram closes with × or Esc, not a stray click
+    if (immersive.isActive || follow.isActive) return // the hologram closes with × or Esc, not a stray click
     select(undefined)
     selectAirport(undefined)
   }
@@ -1247,7 +1264,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     const t = performance.now()
     if (t - lastHover < 50) return
     lastHover = t
-    hoverHex = immersive.hit(e.point) ?? hitAt(e.point)
+    hoverHex = hitAt(e.point)
     const a = find(hoverHex)
     map.getCanvas().style.cursor = a ? 'pointer' : ''
     if (!a) return void tip.remove()
@@ -1326,6 +1343,9 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     tip.remove()
     airportAbort?.abort()
     immersive.destroy()
+    fleet.destroy()
+    follow.destroy()
+    dimBar.remove()
     airportPanel.destroy()
     detail.destroy()
     hud.destroy()
