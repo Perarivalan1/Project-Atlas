@@ -15,7 +15,7 @@ const API = '/api/flights'
 const ID = 'flights'
 const RING_ID = 'flights-selected'
 // Below this zoom the map shows a big part of the world, so 7 overlapping areas are loaded; above it just 1
-const WIDE_BELOW_ZOOM = 0
+const WIDE_BELOW_ZOOM = 5
 const PATH_SOURCE = 'atlas-flight-path'
 const FLOWN_LAYER = 'atlas-flight-flown'
 const HEAD_LAYER = 'atlas-flight-head'
@@ -102,6 +102,7 @@ interface WorldBody {
   stale: boolean
   error?: ApiError
   center?: { lat: number; lon: number }
+  provider?: string
 }
 
 interface AirportInfo {
@@ -269,6 +270,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   let stopped = false
   let pollMs = 30_000
   let regionWide = true
+  let provider = 'adsb.lol' // who sent the latest positions (adsb.fi only while adsb.lol refuses)
   let regionCenter: { lat: number; lon: number } | undefined
   let dataAt = 0 // when the shown snapshot was fetched upstream
   let lastError: string | null = null
@@ -731,7 +733,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     for (const c of commonsPhotos) if (c.kind === 'exact') photos.push({ url: c.url, credit: credit(c) })
     for (const url of [ac?.photo, ac?.photoThumb]) if (url && !photos.some((p) => p.url === url)) photos.push({ url, credit: 'airport-data.com' })
     for (const c of commonsPhotos) if (c.kind === 'similar') photos.push({ url: c.url, label: 'Similar aircraft, same airline', credit: credit(c) })
-    const sources = ['adsb.lol', 'adsbdb']
+    const sources = [provider, 'adsbdb']
     const operator = rawRoute?.airline?.name ?? ac?.owner
     return {
       title: route?.flightNumber ?? label(a),
@@ -761,6 +763,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       count: aircraft.size,
       shown: shownCount,
       updated: dataAt ? clock(dataAt) : null,
+      source: provider,
     })
     detail.render(detailData())
     airportPanel.render(airportCard())
@@ -1151,6 +1154,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       if (!Array.isArray(body.rows)) throw new RequestError('Invalid flight data')
       applyWorld(body as WorldBody & { rows: WorldRow[] })
       regionCenter = body.center
+      if (body.provider === 'adsb.lol' || body.provider === 'adsb.fi') provider = body.provider
       if (body.error) {
         lastError = body.error.message
         backoff(body.error.retryAfter)

@@ -10,6 +10,8 @@ export interface HudState {
   shown: number
   updated: string | null
   note: string | null
+  /** where the positions come from: 'adsb.lol' or 'adsb.fi' */
+  source?: string
 }
 
 export interface PanelData {
@@ -150,6 +152,10 @@ export function createFlightHud(container: HTMLElement, h: HudHandlers): Hud {
       statusText.textContent = s.text
       meta.textContent = !s.enabled || !s.updated ? '' : `${s.count.toLocaleString()} aircraft · ${s.shown.toLocaleString()} in view\nUpdated ${s.updated}`
       note.textContent = s.note ?? ''
+      if (s.source && link.textContent !== s.source) {
+        link.textContent = s.source
+        link.href = s.source === 'adsb.fi' ? 'https://adsb.fi' : 'https://adsb.lol'
+      }
     },
     showPanel(p) {
       panel.hidden = p === null

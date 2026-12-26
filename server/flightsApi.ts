@@ -20,6 +20,7 @@ export interface FlightsConfig {
   commonsUrl: string
   traceUrl: string
   metarUrl: string
+  adsbFiUrl: string
   pollMs: number // how long a snapshot stays fresh (also the browser's poll interval)
 }
 
@@ -43,6 +44,7 @@ export type WorldRow = [
 interface Snapshot {
   time: number // snapshot time, unix seconds
   rows: WorldRow[]
+  provider: 'adsb.lol' | 'adsb.fi'
 }
 
 export interface Airport {
@@ -131,6 +133,7 @@ export function readConfig(env: Record<string, string | undefined>, _cwd: string
     adsbdbUrl: url(env.ADSBDB_URL, 'https://api.adsbdb.com/v0'),
     commonsUrl: url(env.COMMONS_API_URL, 'https://commons.wikimedia.org/w/api.php'),
     traceUrl: url(env.ADSBLOL_TRACE_URL, 'https://adsb.lol/data/traces'),
+    adsbFiUrl: url(env.ADSBFI_URL, 'https://opendata.adsb.fi/api/v3'),
     metarUrl: url(env.METAR_URL, 'https://aviationweather.gov/api/data/metar'),
     // Keep the browser and shared snapshot cache on a 60-second refresh by default.
     pollMs: Math.max(10, num(env.FLIGHTS_POLL_SECONDS, 60)) * 1000,
@@ -271,6 +274,9 @@ function parseRetryAfter(res: Response): number | undefined {
 export function createFlightsHandler(cfg: FlightsConfig) {
   // Live positions: back off briefly (15 s, doubling to 2 min) so one rate-limit hit never means long silence
   const lol = { ...newGuard('adsb.lol'), baseMs: 15_000, maxMs: 120_000 }
+  // Backup for live positions, used while adsb.lol refuses (rate limit etc.). Same data format.
+  const fi = { ...newGuard('adsb.fi'), baseMs: 15_000, maxMs: 120_000 }
+  const worldGuard = newGuard('flights') // never blocks: the two providers have their own guards
   const adsbdb = newGuard('adsbdb')
   const commons = newGuard('Wikimedia Commons')
   const traces = newGuard('adsb.lol traces')
@@ -296,10 +302,8 @@ export function createFlightsHandler(cfg: FlightsConfig) {
     if (g.blockedUntil > Date.now()) return
     g.failures = 0
     g.blockInfo = null
-    if (g === lol) {
-      lastOkAt = Date.now()
-      lastError = null
-    }
+    if (g === lol || g === fi) lastOkAt = Date.now()
+    if (g === lol) lastError = null
   }
 
   // ---- own position recorder ----
@@ -413,52 +417,80 @@ export function createFlightsHandler(cfg: FlightsConfig) {
    * ring of six overlapping ones (about 650 nm out). Failing circles are skipped as long as one works.
    */
   /** One adsb.lol point request. A 429 is reported to the caller instead of blocking everything at once. */
-  async function lolPoint(target: string): Promise<unknown> {
+  async function lolPoint(target: string, label = 'adsb.lol'): Promise<unknown> {
     let res: Response
     try {
       res = await fetch(target, {
         headers: {
           accept: 'application/json',
           'user-agent': USER_AGENT,
-          ...(cfg.adsbLolApiKey ? { 'x-api-key': cfg.adsbLolApiKey } : {}),
+          ...(cfg.adsbLolApiKey && label === 'adsb.lol' ? { 'x-api-key': cfg.adsbLolApiKey } : {}),
         },
         signal: AbortSignal.timeout(10_000),
       })
     } catch (e) {
       const timedOut = e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
-      throw new FlightsError({ kind: timedOut ? 'timeout' : 'network', message: timedOut ? 'adsb.lol timed out' : 'Could not reach adsb.lol' })
+      throw new FlightsError({ kind: timedOut ? 'timeout' : 'network', message: timedOut ? `${label} timed out` : `Could not reach ${label}` })
     }
     if (res.status === 429) {
       await res.body?.cancel()
       throw new FlightsError({
         kind: 'rate_limited',
-        message: 'adsb.lol rate limit reached',
+        message: `${label} rate limit reached`,
         // Respect the provider's reset time instead of retrying while the quota is still blocked.
         retryAfter: Math.min(parseRetryAfter(res) ?? 60, 24 * 60 * 60),
       })
     }
     if (!res.ok) {
       await res.body?.cancel()
-      throw new FlightsError({ kind: 'upstream_error', message: `adsb.lol error (${res.status})` })
+      throw new FlightsError({ kind: 'upstream_error', message: `${label} error (${res.status})` })
     }
     try {
       return await res.json()
     } catch {
-      throw new FlightsError({ kind: 'invalid_response', message: 'adsb.lol sent invalid data' })
+      throw new FlightsError({ kind: 'invalid_response', message: `${label} sent invalid data` })
     }
   }
 
-  async function fetchLolRegion(lat: number, lon: number, circles: number): Promise<Snapshot> {
+  interface Provider {
+    name: 'adsb.lol' | 'adsb.fi'
+    guard: Guard
+    gapMs: number
+    point: (la: number, lo: number) => string
+  }
+  const PRIMARY: Provider = { name: 'adsb.lol', guard: lol, gapMs: 350, point: (la, lo) => `${cfg.adsbLolUrl}/point/${la.toFixed(3)}/${lo.toFixed(3)}/250` }
+  // adsb.fi allows 1 request per second
+  const BACKUP: Provider = { name: 'adsb.fi', guard: fi, gapMs: 1150, point: (la, lo) => `${cfg.adsbFiUrl}/lat/${la.toFixed(3)}/lon/${lo.toFixed(3)}/dist/250` }
+
+  /** Live positions: adsb.lol first; while it refuses, adsb.fi. Each has its own back-off. */
+  async function fetchRegion(lat: number, lon: number, circles: number): Promise<Snapshot> {
+    let firstInfo: ErrorInfo | undefined
+    for (const prov of [PRIMARY, BACKUP]) {
+      if (prov.guard.blockedUntil > Date.now() && prov.guard.blockInfo) {
+        firstInfo ??= { ...prov.guard.blockInfo, retryAfter: Math.ceil((prov.guard.blockedUntil - Date.now()) / 1000) }
+        continue
+      }
+      try {
+        return await fetchLolRegion(lat, lon, circles, prov)
+      } catch (e) {
+        if (!(e instanceof FlightsError)) throw e
+        firstInfo ??= e.info
+      }
+    }
+    throw new FlightsError(firstInfo ?? { kind: 'upstream_error', message: 'No flight data source available' })
+  }
+
+  async function fetchLolRegion(lat: number, lon: number, circles: number, prov: Provider = PRIMARY): Promise<Snapshot> {
     const centres: Array<[number, number]> =
       circles <= 1 ? [[lat, lon]] : [[lat, lon], ...[0, 60, 120, 180, 240, 300].map((b) => offsetNm(lat, lon, b, 400))]
     // One request at a time, centre first. If the service starts refusing (rate limit), stop asking:
     // more requests would only make it worse. Whatever arrived before that is still used.
     const results: Array<PromiseSettledResult<unknown>> = []
     for (let i = 0; i < centres.length; i++) {
-      if (i) await new Promise((r) => setTimeout(r, 350))
+      if (i) await new Promise((r) => setTimeout(r, prov.gapMs))
       const [la, lo] = centres[i]
       try {
-        results.push({ status: 'fulfilled', value: await lolPoint(`${cfg.adsbLolUrl}/point/${la.toFixed(3)}/${lo.toFixed(3)}/250`) })
+        results.push({ status: 'fulfilled', value: await lolPoint(prov.point(la, lo), prov.name) })
       } catch (e) {
         results.push({ status: 'rejected', reason: e })
         if (e instanceof FlightsError && (e.info.kind === 'rate_limited' || e.info.kind === 'network')) break
@@ -485,13 +517,13 @@ export function createFlightsHandler(cfg: FlightsConfig) {
       }
     }
     if (ok === 0) {
-      const info = firstError instanceof FlightsError ? firstError.info : { kind: 'invalid_response' as const, message: 'adsb.lol sent invalid data' }
-      return fail(lol, info, true)
+      const info = firstError instanceof FlightsError ? firstError.info : { kind: 'invalid_response' as const, message: `${prov.name} sent invalid data` }
+      return fail(prov.guard, info, true)
     }
-    succeed(lol)
+    succeed(prov.guard)
     const all = [...rows.values()]
     record(time, all)
-    return { time, rows: all }
+    return { time, rows: all, provider: prov.name }
   }
 
   /** GET JSON from a free community API. Returns null on HTTP 404. */
@@ -766,9 +798,9 @@ export function createFlightsHandler(cfg: FlightsConfig) {
   function worldBody(r: Result<Snapshot>) {
     return {
       ...meta(r),
-      provider: 'adsb.lol',
+      provider: r.entry.value.provider,
       coverage: 'region' as const,
-      attribution: 'Flight data: adsb.lol, https://adsb.lol',
+      attribution: r.entry.value.provider === 'adsb.fi' ? 'Flight data: adsb.fi, https://adsb.fi' : 'Flight data: adsb.lol, https://adsb.lol',
       time: r.entry.value.time,
       count: r.entry.value.rows.length,
       rows: r.entry.value.rows,
@@ -806,6 +838,7 @@ export function createFlightsHandler(cfg: FlightsConfig) {
           pollMs: cfg.pollMs,
           apiKeyConfigured: Boolean(cfg.adsbLolApiKey),
           blockedForSeconds: lol.blockedUntil > now ? Math.ceil((lol.blockedUntil - now) / 1000) : 0,
+          backupBlockedForSeconds: fi.blockedUntil > now ? Math.ceil((fi.blockedUntil - now) / 1000) : 0,
           lastOkAt: lastOkAt || null,
           lastError,
           aircraftRecorded: rec.size,
@@ -820,7 +853,7 @@ export function createFlightsHandler(cfg: FlightsConfig) {
         const qLon = Math.max(-180, Math.min(180, Math.round((Number(url.searchParams.get('lon')) || 10) / grid) * grid))
         const circles = wide ? 7 : 1
         // A little shorter than the browser's poll interval, so its next request is never answered from cache.
-        const r = await cached(`world:${qLat}:${qLon}:${circles}`, cfg.pollMs * 0.9, lol, () => fetchLolRegion(qLat, qLon, circles))
+        const r = await cached(`world:${qLat}:${qLon}:${circles}`, cfg.pollMs * 0.9, worldGuard, () => fetchRegion(qLat, qLon, circles))
         return json(res, 200, { ...worldBody(r), center: { lat: qLat, lon: qLon } })
       }
 
