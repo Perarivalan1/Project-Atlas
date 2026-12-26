@@ -5,7 +5,8 @@
 // Selecting an aircraft loads its route, photo and flown track and draws its path.
 import type { Feature, FeatureCollection } from 'geojson'
 import { Marker, Popup, type ExpressionSpecification, type GeoJSONSource, type Map as MapLibreMap } from 'maplibre-gl'
-import { mountAirports } from './flightAirports'
+import { mountAirports, type Airport } from './flightAirports'
+import { createAirportPanel, type AirportCardData, type BoardRow, type TrafficRow, type WeatherView } from './flightAirportPanel'
 import { createDetailPanel, type DetailData, type DetailStat } from './flightDetail'
 import { RAD, bearingDeg, clampLat, crossTrackNm, distanceNm, formatDuration, greatCircle, splitAtAntimeridian, wrapLon } from './flightGeo'
 import { createFlightHud, type Dot } from './flightHud'
@@ -140,6 +141,26 @@ interface RouteBody {
 interface TrackBody {
   track: { points: Array<[lat: number, lon: number, time: number, altFt: number | null]>; takeoff?: boolean } | null
   source?: string
+}
+
+interface MetarBody {
+  metar: {
+    raw: string
+    time: number | null
+    tempC: number | null
+    dewC: number | null
+    windDir: number | 'VRB' | null
+    windKt: number | null
+    gustKt: number | null
+    visibility: string | null
+    qnhHpa: number | null
+    category: string | null
+    clouds: Array<{ cover: string; baseFt: number | null }>
+  } | null
+}
+
+interface RoutesBody {
+  routes: Record<string, RouteInfo | null>
 }
 
 interface PhotosBody {
@@ -283,6 +304,17 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   let trackLineKey = ''
   let trackLineCache: Array<[number, number, number]> = []
   let trailKey = ''
+  // Selected airport (card with weather, nearby traffic, board, runways)
+  let airportSel: Airport | undefined
+  let airportAbort: AbortController | undefined
+  let metarState: 'loading' | 'ok' | 'none' | 'error' = 'loading'
+  let metarData: MetarBody['metar'] = null
+  let metarError = ''
+  const routeCache = new Map<string, RouteInfo | null>()
+  let routesState: 'idle' | 'loading' | 'ok' | 'error' = 'idle'
+  let routesError = ''
+  let routesKey = ''
+  let routesAt = 0
 
   const everything = (): Tracked[] => (extra && !aircraft.has(extra.hex) ? [...aircraft.values(), extra] : [...aircraft.values()])
   const find = (hex: string | undefined) => (hex ? (aircraft.get(hex) ?? (extra?.hex === hex ? extra : undefined)) : undefined)
@@ -397,6 +429,227 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   // ---- selected-flight details panel ----
   const detail = createDetailPanel(map.getContainer(), () => select(undefined), () => undefined)
+  const airportPanel = createAirportPanel(map.getContainer(), () => selectAirport(undefined), (hex) => select(hex))
+
+  // ---- airport card ----
+  const regionNames = (() => {
+    try {
+      return new Intl.DisplayNames(['en'], { type: 'region' })
+    } catch {
+      return undefined
+    }
+  })()
+  const SURFACES: Record<string, string> = {
+    ASP: 'Asphalt', ASPH: 'Asphalt', CON: 'Concrete', CONC: 'Concrete', GRS: 'Grass', GRASS: 'Grass', GRVL: 'Gravel', GRE: 'Gravel',
+    TURF: 'Turf', DIRT: 'Dirt', SAND: 'Sand', WATER: 'Water', SNOW: 'Snow', ICE: 'Ice', COP: 'Composite', PEM: 'Partly concrete/asphalt',
+  }
+  const surfaceName = (code: string) => {
+    const first = code.toUpperCase().split(/[-/]/)[0].trim()
+    const hit = Object.keys(SURFACES).find((k) => first.startsWith(k.slice(0, 3)))
+    return SURFACES[first] ?? (hit ? SURFACES[hit] : code ? code.toLowerCase() : '')
+  }
+  const COVER: Record<string, string> = { CLR: 'Clear', SKC: 'Clear', NSC: 'Clear', FEW: 'Few', SCT: 'Scattered', BKN: 'Broken', OVC: 'Overcast', VV: 'Sky obscured' }
+  const portMatches = (p: AirportInfo, a: Airport) => (!!p.icao && p.icao === a.icao) || (!!p.iata && !!a.iata && p.iata === a.iata)
+
+  interface Near {
+    t: Tracked
+    d: number
+    kind: 'arriving' | 'departing' | 'ground' | 'nearby'
+  }
+
+  /** Aircraft within 25 nm of the airport, sorted into arriving / departing / on ground / nearby. A guess from heading, height and climb rate. */
+  function nearAirport(ap: Airport): Near[] {
+    const now = Date.now()
+    const here = { lat: ap.lat, lon: ap.lon }
+    const out: Near[] = []
+    for (const t of everything()) {
+      if (now - t.reportedAt > KEEP_MS) continue
+      const p = shown(t, now)
+      const d = distanceNm(here, { lat: p[1], lon: p[0] })
+      if (d > 25) continue
+      if (t.alt === 'ground') {
+        if (d <= 4) out.push({ t, d, kind: 'ground' })
+        continue
+      }
+      const alt = t.alt ?? 0
+      const vr = t.vr ?? 0
+      const toward = t.track === undefined ? 90 : Math.abs(((t.track - bearingDeg({ lat: p[1], lon: p[0] }, here) + 540) % 360) - 180)
+      let kind: Near['kind'] = 'nearby'
+      if (alt <= 12000 && toward < 70 && (vr < -200 || alt < 4000)) kind = 'arriving'
+      else if (alt <= 12000 && toward > 110 && (vr > 200 || alt < 4000)) kind = 'departing'
+      out.push({ t, d, kind })
+    }
+    return out.sort((x, y) => x.d - y.d)
+  }
+
+  function weatherView(): WeatherView | undefined {
+    const m = metarData
+    if (!m) return undefined
+    const v: WeatherView = { raw: m.raw }
+    if (m.category) v.category = m.category
+    if (m.tempC !== null) v.temp = `${Math.round(m.tempC)}°C${m.dewC !== null ? ` · dew ${Math.round(m.dewC)}°` : ''}`
+    if (m.windKt !== null) {
+      v.wind =
+        m.windKt === 0
+          ? 'Calm'
+          : `${m.windDir === 'VRB' ? 'Variable' : m.windDir === null ? '' : `${String(Math.round(m.windDir)).padStart(3, '0')}° `}${Math.round(m.windKt)} kt${m.gustKt ? ` G ${Math.round(m.gustKt)}` : ''}`.trim()
+      if (typeof m.windDir === 'number' && m.windKt > 0) v.windFrom = m.windDir
+    }
+    if (m.visibility) v.visibility = `${m.visibility} mi`
+    if (m.qnhHpa !== null) v.pressure = `${Math.round(m.qnhHpa)} hPa`
+    if (m.clouds.length) {
+      v.clouds = m.clouds
+        .slice(0, 2)
+        .map((c) => `${COVER[c.cover] ?? c.cover}${c.baseFt !== null ? ` ${c.baseFt.toLocaleString()} ft` : ''}`)
+        .join(', ')
+    }
+    if (m.time !== null) v.age = `Observed ${ago(Date.now() - m.time * 1000)}`
+    return v
+  }
+
+  function airportCard(): AirportCardData | null {
+    const ap = airportSel
+    if (!ap) return null
+    const near = nearAirport(ap)
+    const counts = { arriving: 0, departing: 0, ground: 0 }
+    for (const n of near) if (n.kind !== 'nearby') counts[n.kind]++
+    const STATUS = { arriving: 'Arriving', departing: 'Departing', ground: 'On ground', nearby: 'Nearby' } as const
+    const traffic: TrafficRow[] = near.slice(0, 40).map(({ t, d, kind }) => ({
+      hex: t.hex,
+      label: label(t),
+      status: STATUS[kind],
+      detail: kind === 'ground' ? 'on ground' : `${Math.round(d)} nm · ${t.alt === null ? '?' : `${(t.alt as number).toLocaleString()} ft`}`,
+    }))
+
+    // Departures / arrivals: only aircraft whose callsign route really starts or ends here
+    const departures: BoardRow[] = []
+    const arrivals: BoardRow[] = []
+    for (const { t, d, kind } of near) {
+      const r = t.callsign ? routeCache.get(t.callsign.toUpperCase()) : undefined
+      if (!r || !t.callsign) continue
+      const flight = r.flightNumber ?? t.callsign
+      const port = (p: AirportInfo) => `${p.iata ?? p.icao ?? ''} · ${p.city ?? p.name}`
+      if (portMatches(r.origin, ap) && (kind === 'departing' || kind === 'ground')) {
+        departures.push({ hex: t.hex, flight, place: port(r.destination), status: kind === 'ground' ? 'On ground' : `${t.alt === 'ground' ? '' : `${((t.alt as number | null) ?? 0).toLocaleString()} ft`}` })
+      } else if (portMatches(r.destination, ap) && (kind === 'arriving' || kind === 'ground')) {
+        arrivals.push({ hex: t.hex, flight, place: port(r.origin), status: kind === 'ground' ? 'Landed' : `${Math.round(d)} nm out` })
+      }
+    }
+
+    const runways = [...airports.runwaysOf(ap.icao)]
+      .map((r) => ({ r, len: r.lengthFt ?? Math.round(distanceNm({ lat: r.from[1], lon: r.from[0] }, { lat: r.to[1], lon: r.to[0] }) * 6076.12) }))
+      .sort((a, b) => b.len - a.len)
+      .map(({ r, len }) => ({
+        ends: [r.endA, r.endB].filter(Boolean).join(' / ') || '—',
+        size: `${len.toLocaleString()} ft · ${Math.round(len * 0.3048).toLocaleString()} m`,
+        surface: surfaceName(r.surface),
+      }))
+
+    const country = (() => {
+      try {
+        return ap.country ? (regionNames?.of(ap.country) ?? ap.country) : ''
+      } catch {
+        return ap.country
+      }
+    })()
+    const facts = [
+      ...(ap.iata && /^[A-Z]{4}$/.test(ap.icao) ? [`ICAO ${ap.icao}`] : []),
+      ...(ap.elevFt !== null ? [`${ap.elevFt.toLocaleString()} ft elevation`] : []),
+      `${Math.abs(ap.lat).toFixed(3)}°${ap.lat >= 0 ? 'N' : 'S'} ${Math.abs(ap.lon).toFixed(3)}°${ap.lon >= 0 ? 'E' : 'W'}`,
+    ]
+    const view = weatherView()
+    return {
+      code: ap.iata || ap.icao,
+      name: ap.name,
+      place: [ap.city, country].filter(Boolean).join(', '),
+      facts,
+      weather: { state: metarState, message: metarError, ...(view ? { view } : {}) },
+      counts,
+      traffic,
+      board: { state: routesState, message: routesError, departures, arrivals },
+      runways,
+      footer: 'Source: OurAirports · aviationweather.gov · adsb.lol · adsbdb',
+    }
+  }
+
+  function selectAirport(ap: Airport | undefined, fly = false) {
+    airportAbort?.abort()
+    airportAbort = undefined
+    airportSel = ap
+    metarData = null
+    metarError = ''
+    routesState = 'idle'
+    routesKey = ''
+    routesAt = 0
+    if (ap) {
+      if (selected) select(undefined)
+      if (fly) map.flyTo({ center: [ap.lon, ap.lat], zoom: Math.max(map.getZoom(), 10), duration: 1400, essential: true })
+      const controller = new AbortController()
+      airportAbort = controller
+      if (/^[A-Z]{4}$/.test(ap.icao)) {
+        metarState = 'loading'
+        api<MetarBody>(`/metar?icao=${ap.icao}`, controller.signal)
+          .then((b) => {
+            if (airportSel !== ap) return
+            metarData = b.metar
+            metarState = b.metar ? 'ok' : 'none'
+          })
+          .catch((e: unknown) => {
+            if (isAbort(e) || airportSel !== ap) return
+            metarState = 'error'
+            metarError = e instanceof Error ? e.message : 'Weather unavailable'
+          })
+          .finally(() => airportSel === ap && refreshUi())
+      } else {
+        metarState = 'none'
+      }
+    }
+    refreshUi()
+  }
+
+  /** Looks up routes (by callsign) of the aircraft that look like they arrive or leave this airport. */
+  function updateBoardRoutes() {
+    const ap = airportSel
+    const signal = airportAbort?.signal
+    if (!ap || !signal || routesState === 'loading') return
+    const cands = nearAirport(ap)
+      .filter((n) => n.kind !== 'nearby' && n.t.callsign)
+      .sort((a, b) => Number(a.kind === 'ground') - Number(b.kind === 'ground') || a.d - b.d)
+      .map((n) => n.t.callsign!.toUpperCase())
+    const need = [...new Set(cands)].filter((c) => !routeCache.has(c)).slice(0, 12)
+    const key = need.join(',')
+    if (!need.length) {
+      if (routesState === 'idle') routesState = 'ok'
+      return
+    }
+    if (key === routesKey && Date.now() - routesAt < 60_000) return
+    routesKey = key
+    routesAt = Date.now()
+    routesState = 'loading'
+    api<RoutesBody>(`/routes?cs=${encodeURIComponent(key)}`, signal)
+      .then((b) => {
+        if (airportSel !== ap) return
+        for (const c of need) routeCache.set(c, b.routes[c] ?? null)
+        routesState = 'ok'
+      })
+      .catch((e: unknown) => {
+        if (isAbort(e) || airportSel !== ap) return
+        routesState = 'error'
+        routesError = e instanceof Error ? e.message : 'Routes unavailable'
+      })
+      .finally(() => airportSel === ap && refreshUi())
+  }
+
+  /** Counts low aircraft (on the ground or under 8,000 ft) near each airport for the traffic rings on the map. */
+  function updateBusy() {
+    const counts = new Map<string, number>()
+    for (const t of aircraft.values()) {
+      if (t.alt !== 'ground' && (t.alt === null || t.alt > 8000)) continue
+      const ap = airports.nearest(t.lat, t.lon, 6)
+      if (ap) counts.set(ap.icao, (counts.get(ap.icao) ?? 0) + 1)
+    }
+    airports.setBusy(counts)
+  }
 
   /**
    * The route comes from a callsign lookup, and airlines reuse one callsign for several legs a
@@ -510,6 +763,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       updated: dataAt ? clock(dataAt) : null,
     })
     detail.render(detailData())
+    airportPanel.render(airportCard())
     onStatus?.({ count: aircraft.size, error: lastError })
   }
 
@@ -786,6 +1040,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   }
 
   function select(hex: string | undefined) {
+    if (hex && airportSel) selectAirport(undefined)
     selected = hex
     stopMarker()
     if (!hex) {
@@ -880,6 +1135,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     aircraft = next
     extra = selected && !next.has(selected) ? previous : undefined
     dataAt = snapshotAt
+    updateBusy()
   }
 
   async function fetchWorld() {
@@ -928,13 +1184,25 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     const q = raw.trim().toUpperCase()
     if (q.length < 2) return
     const all = everything()
+    const openAirport = (a: Airport) => {
+      hud.setSearchMessage(null)
+      selectAirport(a, true)
+    }
+    // 1. an exact flight, 2. an exact airport code, 3. flights starting with it, 4. airports by name
     let hit = all.find((a) => a.hex.toUpperCase() === q || a.callsign?.toUpperCase() === q)
+    const matches = airports.search(q)
+    const exactAirport = matches.find((a) => a.iata === q || a.icao === q)
+    if (!hit && exactAirport) return openAirport(exactAirport)
     if (!hit) {
       const prefix = all.filter((a) => a.callsign?.toUpperCase().startsWith(q))
       if (prefix.length === 1) hit = prefix[0]
-      else if (prefix.length > 1) return hud.setSearchMessage(`${prefix.length} callsigns start with ${q}. Type more of it`)
+      else if (prefix.length > 1 && !matches.length) return hud.setSearchMessage(`${prefix.length} callsigns start with ${q}. Type more of it`)
     }
-    if (!hit) return hud.setSearchMessage('Not in the latest update. It may be off radar or outside coverage')
+    if (!hit && matches.length === 1) return openAirport(matches[0])
+    if (!hit && matches.length > 1) {
+      return hud.setSearchMessage(`${matches.length}+ airports match: ${matches.slice(0, 3).map((a) => a.iata || a.icao).join(', ')}. Type its code`)
+    }
+    if (!hit) return hud.setSearchMessage('No flight or airport found. A flight may be off radar or outside coverage')
     hud.setSearchMessage(null)
     select(hit.hex)
   }
@@ -951,7 +1219,17 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     return map.queryRenderedFeatures(box, { layers: [ID] })[0]?.properties?.hex as string | undefined
   }
 
-  const onClick = (e: { point: { x: number; y: number } }) => select(hitAt(e.point))
+  const onClick = (e: { point: { x: number; y: number } }) => {
+    const hex = hitAt(e.point)
+    if (hex) return select(hex)
+    const ap = airports.hit(e.point)
+    if (ap) {
+      select(undefined)
+      return selectAirport(ap, map.getZoom() < 8)
+    }
+    select(undefined)
+    selectAirport(undefined)
+  }
 
   const onMouseMove = (e: { point: { x: number; y: number } }) => {
     const t = performance.now()
@@ -992,7 +1270,10 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   }
 
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape' && selected) select(undefined)
+    if (e.key === 'Escape') {
+      if (selected) select(undefined)
+      if (airportSel) selectAirport(undefined)
+    }
   }
   const onVisible = () => {
     if (!document.hidden && canFetch() && Date.now() - dataAt > pollMs) void fetchWorld()
@@ -1008,6 +1289,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   const clockTimer = window.setInterval(() => {
     if (canFetch() && Date.now() - lastAttemptAt >= pollMs) void fetchWorld()
     else refreshRegion()
+    if (airportSel) updateBoardRoutes()
     refreshUi()
   }, 1000)
 
@@ -1030,6 +1312,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     window.removeEventListener('keydown', onKey)
     document.removeEventListener('visibilitychange', onVisible)
     tip.remove()
+    airportAbort?.abort()
+    airportPanel.destroy()
     detail.destroy()
     hud.destroy()
     // The map may already have been destroyed by React cleanup

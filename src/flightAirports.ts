@@ -15,6 +15,9 @@ type AirportRow = [
   lat: number,
   lon: number,
   rank: number,
+  elevFt?: number | null,
+  city?: string,
+  country?: string,
 ]
 
 export interface Airport {
@@ -23,16 +26,47 @@ export interface Airport {
   name: string
   lat: number
   lon: number
-  rank: number
+  rank: number // 0 large, 1 medium, 2 small
+  elevFt: number | null
+  city: string
+  country: string // ISO code, e.g. "IN"
+}
+
+/** [lat1, lon1, lat2, lon2, endA, endB, lengthFt, surface]: the last four may be missing in older data files */
+type RunwayRow = [number, number, number, number, string?, string?, (number | null)?, string?]
+
+export interface Runway {
+  from: [number, number] // [lon, lat]
+  to: [number, number]
+  endA: string
+  endB: string
+  lengthFt: number | null
+  surface: string
 }
 
 interface AirportFile {
   airports: AirportRow[]
-  runways: Record<string, Array<[number, number, number, number]>>
+  runways: Record<string, RunwayRow[]>
 }
 
 const SOURCE = 'atlas-airports'
 const ICON = 'atlas-airport'
+const RUNWAY_SOURCE = 'atlas-runways'
+const RUNWAY_LAYER = 'atlas-runways-line'
+const BUSY_LAYER = 'atlas-airports-busy'
+const CSS_ID = 'atlas-airport-style'
+const RUNWAY_LABEL_ZOOM = 11.5
+const MAX_RUNWAY_LABELS = 80
+
+// Label look: the code in a small monospace chip, the official name next to it
+const CSS = `
+.atlas-ap{display:flex;align-items:center;gap:6px;pointer-events:none;white-space:nowrap;text-shadow:0 0 3px #04101c,0 0 3px #04101c,0 0 7px #04101c}
+.atlas-ap-code{font:600 9.5px/1 ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;letter-spacing:.09em;color:#7fe3f5;padding:3px 5px 2px;border:1px solid rgba(127,227,245,.4);border-radius:4px;background:rgba(6,16,26,.72);text-shadow:none}
+.atlas-ap-name{font:500 10.5px/1.1 Inter,system-ui,sans-serif;letter-spacing:.015em;color:#dbe7f0}
+.atlas-ap.r0 .atlas-ap-name{font-size:11.5px;font-weight:600;color:#f1f7fb}
+.atlas-ap.r2 .atlas-ap-name{font-size:9.5px;color:#aebdc9}
+.atlas-rwy{pointer-events:none;font:600 9px/1 ui-monospace,"SF Mono",Menlo,Consolas,monospace;letter-spacing:.06em;color:#0b1520;background:rgba(223,234,242,.92);padding:2px 4px;border-radius:3px}
+`
 
 const ICON_URLS = [
   '/airport-icon.png',
@@ -212,6 +246,15 @@ export interface AirportLayer {
     points: T[],
   ): T[] | undefined
 
+  /** The airport icon under a screen point, if any. */
+  hit(point: { x: number; y: number }): Airport | undefined
+  /** Airports matching a code (IATA/ICAO) or part of a name or city, best first. */
+  search(query: string, limit?: number): Airport[]
+  /** Runways of an airport (only those with known end positions). */
+  runwaysOf(icao: string): Runway[]
+  /** How many aircraft are near each airport right now; draws a ring around busy ones. */
+  setBusy(counts: Map<string, number>): void
+
   destroy(): void
 }
 
@@ -239,14 +282,32 @@ function validCoordinates(lat: number, lon: number): boolean {
 // --------------------------------------------------
 
 export function mountAirports(map: MapLibreMap): AirportLayer {
+  // The style JSON is loaded (sources may still be loading: adding layers already works then)
+  const styleReady = () => {
+    try {
+      return Boolean(map.getStyle())
+    } catch {
+      return false
+    }
+  }
   let airports: Airport[] = []
+  let byIcao = new Map<string, Airport>()
   let runways: AirportFile['runways'] = {}
+  let busyPrev = new Map<string, number>()
+  let busyPending: Map<string, number> | undefined
+  if (!document.getElementById(CSS_ID)) {
+    const style = document.createElement('style')
+    style.id = CSS_ID
+    style.textContent = CSS
+    document.head.append(style)
+  }
 
   let stopped = false
   let timer: number | undefined
   let styleGeneration = 0
 
   const labels = new Map<string, Marker>()
+  const rwyLabels = new Map<string, Marker>()
 
   // ------------------------------------------------
   // AIRPORT LABELS
@@ -315,19 +376,20 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
       if (labels.has(id)) continue
 
       const element = document.createElement('div')
+      element.className = `atlas-ap r${airport.rank}`
 
-      element.textContent = airport.name
-
-      element.style.cssText = `
-        pointer-events: none;
-        white-space: nowrap;
-        font: 500 10px Inter, system-ui, sans-serif;
-        color: #cfe0ec;
-        text-shadow:
-          0 0 3px #04101c,
-          0 0 3px #04101c,
-          0 0 6px #04101c;
-      `
+      // a code chip when the airport has a real code (IATA, or a four-letter ICAO)
+      const code = airport.iata || (/^[A-Z]{4}$/.test(airport.icao) ? airport.icao : '')
+      if (code) {
+        const chip = document.createElement('span')
+        chip.className = 'atlas-ap-code'
+        chip.textContent = code
+        element.append(chip)
+      }
+      const nameEl = document.createElement('span')
+      nameEl.className = 'atlas-ap-name'
+      nameEl.textContent = airport.name // the official airport name, in full
+      element.append(nameEl)
 
       const marker = new Marker({
         element,
@@ -341,6 +403,31 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
         .addTo(map)
 
       labels.set(id, marker)
+    }
+
+    // Runway numbers at the ends of the runways, only when really close
+    const wantRwy = new Map<string, { lon: number; lat: number; text: string }>()
+    if (zoom >= RUNWAY_LABEL_ZOOM) {
+      for (const airport of wanted.values()) {
+        for (const r of runwaysOf(airport.icao)) {
+          if (r.endA) wantRwy.set(`${airport.icao}:${r.endA}`, { lon: r.from[0], lat: r.from[1], text: r.endA })
+          if (r.endB) wantRwy.set(`${airport.icao}:${r.endB}`, { lon: r.to[0], lat: r.to[1], text: r.endB })
+        }
+        if (wantRwy.size >= MAX_RUNWAY_LABELS) break
+      }
+    }
+    for (const [id, marker] of rwyLabels) {
+      if (!wantRwy.has(id)) {
+        marker.remove()
+        rwyLabels.delete(id)
+      }
+    }
+    for (const [id, r] of wantRwy) {
+      if (rwyLabels.has(id)) continue
+      const el = document.createElement('div')
+      el.className = 'atlas-rwy'
+      el.textContent = r.text
+      rwyLabels.set(id, new Marker({ element: el }).setLngLat([r.lon, r.lat]).addTo(map))
     }
   }
 
@@ -372,7 +459,22 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
     map.addSource(SOURCE, {
       type: 'geojson',
       data,
+      promoteId: 'icao', // lets feature-state (the traffic rings) address each airport
     })
+  }
+
+  function runwayData(): FeatureCollection {
+    const features: Feature[] = []
+    for (const airport of airports) {
+      for (const r of runwaysOf(airport.icao)) {
+        features.push({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [r.from, r.to] } })
+      }
+    }
+    return { type: 'FeatureCollection', features }
+  }
+
+  function createRunwaySource() {
+    if (!map.getSource(RUNWAY_SOURCE)) map.addSource(RUNWAY_SOURCE, { type: 'geojson', data: runwayData() })
   }
 
   function updateSource() {
@@ -400,6 +502,37 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
   // ------------------------------------------------
 
   function addAirportLayers() {
+    if (!map.getLayer(RUNWAY_LAYER)) {
+      map.addLayer({
+        id: RUNWAY_LAYER,
+        type: 'line',
+        source: RUNWAY_SOURCE,
+        minzoom: 8.5,
+        layout: { 'line-cap': 'butt' },
+        paint: {
+          'line-color': '#dfeaf2',
+          'line-opacity': ['interpolate', ['linear'], ['zoom'], 8.5, 0.5, 11, 0.9],
+          'line-width': ['interpolate', ['linear'], ['zoom'], 8.5, 1, 12, 3, 15, 9, 17, 24],
+        },
+      })
+    }
+    // Ring around airports with aircraft nearby: bigger ring, more traffic
+    if (!map.getLayer(BUSY_LAYER)) {
+      map.addLayer({
+        id: BUSY_LAYER,
+        type: 'circle',
+        source: SOURCE,
+        minzoom: 3.2,
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['coalesce', ['feature-state', 'busy'], 0], 0, 0, 1, 8, 4, 13, 12, 19, 30, 26],
+          'circle-color': 'rgba(34,211,238,0.12)',
+          'circle-stroke-color': '#22d3ee',
+          'circle-stroke-width': 1,
+          'circle-stroke-opacity': 0.7,
+          'circle-pitch-alignment': 'viewport',
+        },
+      })
+    }
     for (const layer of LAYERS) {
       if (map.getLayer(layer.id)) continue
 
@@ -439,6 +572,7 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
 
         paint: {
           'icon-opacity': 0.9,
+          'icon-color': '#a9bccb', // tints the built-in icon; your own icon keeps its colours
         },
       })
     }
@@ -449,7 +583,7 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
   // ------------------------------------------------
 
   async function initializeStyle() {
-    if (stopped || !map.isStyleLoaded()) return
+    if (stopped || !styleReady()) return
 
     const generation = ++styleGeneration
 
@@ -459,12 +593,13 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
       if (
         stopped ||
         generation !== styleGeneration ||
-        !map.isStyleLoaded()
+        !styleReady()
       ) {
         return
       }
 
       createSource()
+      createRunwaySource()
 
       if (!map.hasImage(ICON)) {
         if (customIcon) {
@@ -486,6 +621,7 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
       addAirportLayers()
       updateSource()
       refreshLabels()
+      if (busyPending) applyBusy(busyPending)
     } catch (error) {
       console.error('[ATLAS] Airport layer initialization failed:', error)
     }
@@ -515,7 +651,7 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
   map.on('style.load', onStyleLoad)
 
   // Handle a map whose style is already loaded.
-  if (map.isStyleLoaded()) {
+  if (styleReady()) {
     void initializeStyle()
   }
 
@@ -537,22 +673,27 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
         row[5] >= 0 &&
         row[5] <= 2
       ))
-      .map(([icao, iata, name, lat, lon, rank]) => ({
-        icao,
-        iata,
-        name,
-        lat,
-        lon,
-        rank,
+      .map((row): Airport => ({
+        icao: row[0],
+        iata: row[1],
+        name: row[2],
+        lat: row[3],
+        lon: row[4],
+        rank: row[5],
+        elevFt: typeof row[6] === 'number' ? row[6] : null,
+        city: typeof row[7] === 'string' ? row[7] : '',
+        country: typeof row[8] === 'string' ? row[8] : '',
       }))
+    byIcao = new Map(airports.map((a) => [a.icao, a]))
 
     // Larger airports first.
     airports.sort((a, b) => a.rank - b.rank)
 
     runways = file.runways ?? {}
 
-    if (map.isStyleLoaded() && map.getSource(SOURCE)) {
+    if (styleReady() && map.getSource(SOURCE)) {
       updateSource()
+      map.getSource<GeoJSONSource>(RUNWAY_SOURCE)?.setData(runwayData())
     }
 
     refreshLabels()
@@ -561,6 +702,68 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
       `[ATLAS] Loaded ${airports.length} airports.`,
     )
   })
+
+  // ------------------------------------------------
+  // RUNWAYS, SEARCH, CLICKS, TRAFFIC RINGS
+  // ------------------------------------------------
+
+  const runwayCache = new Map<string, Runway[]>()
+
+  function runwaysOf(icao: string): Runway[] {
+    let list = runwayCache.get(icao)
+    if (list) return list
+    list = (runways[icao] ?? []).map((r) => ({
+      from: [r[1], r[0]] as [number, number],
+      to: [r[3], r[2]] as [number, number],
+      endA: r[4] ?? '',
+      endB: r[5] ?? '',
+      lengthFt: r[6] ?? null,
+      surface: r[7] ?? '',
+    }))
+    if (airports.length) runwayCache.set(icao, list)
+    return list
+  }
+
+  function hit(point: { x: number; y: number }): Airport | undefined {
+    const ids = LAYERS.map((l) => l.id).filter((id) => map.getLayer(id))
+    if (!ids.length) return undefined
+    const box: [[number, number], [number, number]] = [
+      [point.x - 11, point.y - 11],
+      [point.x + 11, point.y + 11],
+    ]
+    const found = map.queryRenderedFeatures(box, { layers: ids })
+    let best: Airport | undefined
+    for (const f of found) {
+      const a = byIcao.get(String(f.properties?.icao))
+      if (a && (!best || a.rank < best.rank)) best = a
+    }
+    return best
+  }
+
+  function search(query: string, limit = 5): Airport[] {
+    const q = query.trim().toUpperCase()
+    if (q.length < 2) return []
+    const exact = airports.filter((a) => a.iata === q || a.icao === q)
+    if (exact.length) return exact.slice(0, limit)
+    const lower = q.toLowerCase()
+    return airports
+      .filter((a) => a.name.toLowerCase().includes(lower) || a.city.toLowerCase().includes(lower))
+      .sort((a, b) => a.rank - b.rank || a.name.length - b.name.length)
+      .slice(0, limit)
+  }
+
+  function applyBusy(counts: Map<string, number>) {
+    if (!map.getSource(SOURCE)) {
+      busyPending = counts
+      return
+    }
+    busyPending = counts
+    for (const [icao, n] of counts) {
+      if (busyPrev.get(icao) !== n) map.setFeatureState({ source: SOURCE, id: icao }, { busy: n })
+    }
+    for (const icao of busyPrev.keys()) if (!counts.has(icao)) map.setFeatureState({ source: SOURCE, id: icao }, { busy: 0 })
+    busyPrev = counts
+  }
 
   // ------------------------------------------------
   // NEAREST AIRPORT LOOKUP
@@ -799,18 +1002,23 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
     }
 
     labels.clear()
+    for (const marker of rwyLabels.values()) marker.remove()
+    rwyLabels.clear()
+    document.getElementById(CSS_ID)?.remove()
 
     // Remove map resources if the style is available.
-    if (map.isStyleLoaded()) {
+    if (styleReady()) {
       for (const layer of [...LAYERS].reverse()) {
         if (map.getLayer(layer.id)) {
           map.removeLayer(layer.id)
         }
       }
 
+      for (const id of [BUSY_LAYER, RUNWAY_LAYER]) if (map.getLayer(id)) map.removeLayer(id)
       if (map.getSource(SOURCE)) {
         map.removeSource(SOURCE)
       }
+      if (map.getSource(RUNWAY_SOURCE)) map.removeSource(RUNWAY_SOURCE)
 
       if (map.hasImage(ICON)) {
         map.removeImage(ICON)
@@ -821,6 +1029,10 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
   return {
     nearest,
     takeoffOnRunway,
+    hit,
+    search,
+    runwaysOf,
+    setBusy: applyBusy,
     destroy,
   }
 }

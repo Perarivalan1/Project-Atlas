@@ -121,7 +121,7 @@ export function createFlightHud(container: HTMLElement, h: HudHandlers): Hud {
   const form = el('form')
   const input = el('input')
   input.type = 'search'
-  input.placeholder = 'Callsign or ICAO hex'
+  input.placeholder = 'Flight, hex or airport'
   input.setAttribute('aria-label', 'Search aircraft')
   input.autocomplete = 'off'
   input.maxLength = 20

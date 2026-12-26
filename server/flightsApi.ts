@@ -5,6 +5,7 @@
 //     the area around the map centre: a circle plus a ring of six overlapping 250 nm circles.
 //   - adsbdb.com: aircraft registration, type, owner and photo; route and airline for a callsign (/route)
 //   - adsb.lol website data: the whole track of one aircraft (/track)
+//   - aviationweather.gov: current weather report (METAR) of an airport (/metar)
 //   - Wikimedia Commons: photos of a specific aircraft, found by its registration (/photos)
 //
 // The browser never talks to these services directly. This service keeps shared caches,
@@ -18,6 +19,7 @@ export interface FlightsConfig {
   adsbdbUrl: string
   commonsUrl: string
   traceUrl: string
+  metarUrl: string
   pollMs: number // how long a snapshot stays fresh (also the browser's poll interval)
 }
 
@@ -129,6 +131,7 @@ export function readConfig(env: Record<string, string | undefined>, _cwd: string
     adsbdbUrl: url(env.ADSBDB_URL, 'https://api.adsbdb.com/v0'),
     commonsUrl: url(env.COMMONS_API_URL, 'https://commons.wikimedia.org/w/api.php'),
     traceUrl: url(env.ADSBLOL_TRACE_URL, 'https://adsb.lol/data/traces'),
+    metarUrl: url(env.METAR_URL, 'https://aviationweather.gov/api/data/metar'),
     // Keep the browser and shared snapshot cache on a 60-second refresh by default.
     pollMs: Math.max(10, num(env.FLIGHTS_POLL_SECONDS, 60)) * 1000,
   }
@@ -271,6 +274,7 @@ export function createFlightsHandler(cfg: FlightsConfig) {
   const adsbdb = newGuard('adsbdb')
   const commons = newGuard('Wikimedia Commons')
   const traces = newGuard('adsb.lol traces')
+  const weather = newGuard('aviationweather.gov')
   const cache = new Map<string, { at: number; value: unknown }>()
   const inflight = new Map<string, Promise<{ at: number; value: unknown }>>()
   let lastOkAt = 0
@@ -651,6 +655,87 @@ export function createFlightsHandler(cfg: FlightsConfig) {
     return out
   }
 
+  // ---- airport weather (METAR) from aviationweather.gov ----
+  interface Metar {
+    raw: string
+    time: number | null // unix seconds
+    tempC: number | null
+    dewC: number | null
+    windDir: number | 'VRB' | null
+    windKt: number | null
+    gustKt: number | null
+    visibility: string | null // statute miles as reported, e.g. "10+"
+    qnhHpa: number | null
+    category: string | null // VFR / MVFR / IFR / LIFR
+    clouds: Array<{ cover: string; baseFt: number | null }>
+  }
+
+  function toMetar(v: unknown): Metar | null {
+    const m = (Array.isArray(v) ? v[0] : null) as Record<string, unknown> | null
+    const raw = text(m?.rawOb, 400)
+    if (!m || !raw) return null
+    const dir = m.wdir === 'VRB' ? 'VRB' : num(m.wdir)
+    const vis = typeof m.visib === 'string' || typeof m.visib === 'number' ? String(m.visib).slice(0, 8) : null
+    const clouds = Array.isArray(m.clouds)
+      ? m.clouds
+          .map((c) => {
+            const o = (c ?? {}) as Record<string, unknown>
+            const cover = text(o.cover, 4)
+            return cover ? { cover, baseFt: num(o.base) } : null
+          })
+          .filter((c): c is { cover: string; baseFt: number | null } => c !== null)
+          .slice(0, 4)
+      : []
+    return {
+      raw,
+      time: num(m.obsTime),
+      tempC: num(m.temp),
+      dewC: num(m.dewp),
+      windDir: dir,
+      windKt: num(m.wspd),
+      gustKt: num(m.wgst),
+      visibility: vis,
+      qnhHpa: num(m.altim),
+      category: text(m.fltCat, 5),
+      clouds,
+    }
+  }
+
+  /** Latest weather report of one airport. Null when the airport has no weather station. */
+  async function fetchMetar(icao: string): Promise<Metar | null> {
+    let res: Response
+    try {
+      // no API key here: this is a different service
+      res = await fetch(`${cfg.metarUrl}?ids=${icao}&format=json`, {
+        headers: { accept: 'application/json', 'user-agent': USER_AGENT },
+        signal: AbortSignal.timeout(10_000),
+      })
+    } catch (e) {
+      const timedOut = e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
+      return fail(weather, { kind: timedOut ? 'timeout' : 'network', message: timedOut ? 'Weather service timed out' : 'Could not reach the weather service' }, true)
+    }
+    if (res.status === 204 || res.status === 404) {
+      await res.body?.cancel()
+      succeed(weather)
+      return null
+    }
+    if (res.status === 429) {
+      await res.body?.cancel()
+      return fail(weather, { kind: 'rate_limited', message: 'Weather service rate limit reached', retryAfter: Math.min(parseRetryAfter(res) ?? 60, 600) }, true)
+    }
+    if (!res.ok) {
+      await res.body?.cancel()
+      return fail(weather, { kind: 'upstream_error', message: `Weather service error (${res.status})` }, true)
+    }
+    try {
+      const body = await res.json()
+      succeed(weather)
+      return toMetar(body)
+    } catch {
+      return fail(weather, { kind: 'invalid_response', message: 'Weather service sent invalid data' }, true)
+    }
+  }
+
   function json(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) {
     res.statusCode = status
     res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -780,6 +865,27 @@ export function createFlightsHandler(cfg: FlightsConfig) {
         if (!/^[A-Za-z0-9-]{3,12}$/.test(reg) && !(type && airline)) return json(res, 200, { photos: [] })
         const r = await cached(`ph:${reg}|${type}|${airline}`.toLowerCase(), 7 * 86_400_000, commons, () => fetchPhotos(reg, type, airline))
         return json(res, 200, { photos: r.entry.value })
+      }
+
+      if (url.pathname === '/metar') {
+        const icao = (url.searchParams.get('icao') ?? '').trim().toUpperCase()
+        if (!/^[A-Z0-9]{3,4}$/.test(icao)) return json(res, 400, { error: { kind: 'invalid_response', message: 'Bad airport code' } })
+        const r = await cached(`wx:${icao}`, 5 * 60_000, weather, () => fetchMetar(icao))
+        return json(res, 200, { metar: r.entry.value, ...(r.stale ? { stale: true } : {}) })
+      }
+
+      if (url.pathname === '/routes') {
+        // Routes of up to 12 callsigns at once (for an airport's board). Each one is cached for an hour.
+        const list = [...new Set((url.searchParams.get('cs') ?? '').toUpperCase().split(',').map((c) => c.trim()).filter((c) => /^[A-Z0-9]{2,8}$/.test(c)))].slice(0, 12)
+        const settled = await Promise.allSettled(list.map((c) => routeInfo(c)))
+        const routes: Record<string, RouteInfo | null> = {}
+        let blocked: ErrorInfo | undefined
+        settled.forEach((r, i) => {
+          if (r.status === 'fulfilled') routes[list[i]] = r.value.entry.value
+          else if (r.reason instanceof FlightsError) blocked ??= r.reason.info
+        })
+        if (list.length && Object.keys(routes).length === 0 && blocked) return sendError(res, blocked)
+        return json(res, 200, { routes, ...(blocked ? { partial: true } : {}) })
       }
 
       const traceTest = /^\/trace-test\/([0-9a-fA-F]{6})$/.exec(url.pathname)
