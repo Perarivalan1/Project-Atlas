@@ -1076,7 +1076,9 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   function backoff(retryAfter?: number) {
     fails++
-    nextAllowedAt = Date.now() + Math.max((retryAfter ?? 0) * 1000, Math.min(pollMs * 2 ** (fails - 1), MAX_BACKOFF_MS))
+    // Nothing loaded yet and the server may just be waking up (free hosting sleeps): try again soon, twice
+    const wait = !dataAt && fails <= 2 && !retryAfter ? 8000 : Math.min(pollMs * 2 ** (fails - 1), MAX_BACKOFF_MS)
+    nextAllowedAt = Date.now() + Math.max((retryAfter ?? 0) * 1000, wait)
   }
 
   function applyWorld(body: WorldBody & { rows: WorldRow[] }) {
