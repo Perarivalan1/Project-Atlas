@@ -6,7 +6,7 @@
 import type { Feature, FeatureCollection } from 'geojson'
 import { Marker, Popup, type ExpressionSpecification, type GeoJSONSource, type Map as MapLibreMap } from 'maplibre-gl'
 import { mountAirports, type Airport } from './flightAirports'
-import { createImmersive, type ImmersiveFrame } from './flightImmersive'
+import { createSkyView, type SkyFrame } from './flightSky'
 import { createAirportPanel, type AirportCardData, type BoardRow, type TrafficRow, type WeatherView } from './flightAirportPanel'
 import { createDetailPanel, type DetailData, type DetailStat } from './flightDetail'
 import { RAD, bearingDeg, clampLat, crossTrackNm, distanceNm, formatDuration, greatCircle, splitAtAntimeridian, wrapLon } from './flightGeo'
@@ -43,7 +43,7 @@ const BLEND_MS = 2000 // glide from the old estimate to a fresh report instead o
 const MAX_BACKOFF_MS = 15 * 60_000
 const SMOOTH_ZOOM = 6 // from this zoom on (and with few aircraft in view) icons are redrawn ~30 times a second
 const SMOOTH_MAX_AIRCRAFT = 600
-const SMOOTH_FRAME_MS = 33
+const SMOOTH_FRAME_MS = 100
 
 export interface FlightStatus {
   count: number
@@ -441,7 +441,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   // ---- selected-flight details panel ----
   const detail = createDetailPanel(map.getContainer(), () => select(undefined), () => undefined, () => openImmersive())
-  const immersive = createImmersive(map.getContainer(), () => immersiveFrame(), () => closeImmersive())
+  const immersive = createSkyView(map, () => immersiveFrame(), () => closeImmersive())
   const airportPanel = createAirportPanel(map.getContainer(), () => selectAirport(undefined), (hex) => select(hex))
 
   // ---- airport card ----
@@ -654,10 +654,6 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   }
 
   // ---- 3D view ----
-  let trafficAt = 0
-  let trafficCache: Array<[number, number, number]> = []
-  let titleAt = 0
-  let titleCache = { title: '', subtitle: '' }
   let pathAt = 0
 
   function openImmersive() {
@@ -670,7 +666,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     }
     const a = find(selected)
     if (a) updatePath(a, Date.now())
-    immersive.open()
+    immersive.start()
   }
 
   function closeImmersive() {
@@ -680,10 +676,10 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     } catch {
       // not saved
     }
-    immersive.close()
+    immersive.stop()
   }
 
-  function immersiveFrame(): ImmersiveFrame | null {
+  function immersiveFrame(): SkyFrame | null {
     const a = find(selected)
     if (!a) return null
     const now = Date.now()
@@ -692,40 +688,15 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       pathAt = now
       updatePath(a, now) // keeps the path up to date even when the map is zoomed far out
     }
-    if (now - titleAt > 1000) {
-      titleAt = now
-      const d = detailData()
-      titleCache = { title: d?.title ?? label(a), subtitle: d?.subtitle ?? '' }
-    }
-    if (now - trafficAt > 400) {
-      trafficAt = now
-      const out: Array<[number, number, number]> = []
-      const cosLat = Math.max(0.2, Math.cos(pos[1] * RAD))
-      for (const t of aircraft.values()) {
-        if (t.hex === a.hex || out.length >= 400) continue
-        if (Math.abs(t.lat - pos[1]) > 2.2 || Math.abs(((t.lon - pos[0] + 540) % 360) - 180) * cosLat > 2.2) continue
-        out.push([t.lon, t.lat, t.alt === 'ground' ? 0 : (t.alt ?? 0)])
-      }
-      trafficCache = out
-    }
-    const rawRoute = info?.route ?? undefined
-    const route = rawRoute && !routeMismatch(a, pos, rawRoute) ? rawRoute : undefined
-    const port = (p: AirportInfo) => ({ code: p.iata ?? p.icao ?? '', lat: p.lat, lon: p.lon })
     return {
       hex: a.hex,
-      title: titleCache.title,
-      subtitle: titleCache.subtitle,
       lat: pos[1],
       lon: pos[0],
       altFt: a.alt === 'ground' ? 0 : (a.alt ?? 0),
       headingDeg: a.track ?? 0,
-      vrFpm: a.vr ?? 0,
-      gsKt: a.gs ?? 0,
       silhouette: AIRCRAFT_PATHS[a.category],
       trailKey: `${a.hex}:${trailKey}`,
       trail: trailPts,
-      ...(route ? { origin: port(route.origin), destination: port(route.destination), remainingNm: distanceNm({ lat: pos[1], lon: pos[0] }, route.destination) } : {}),
-      traffic: trafficCache,
     }
   }
 
@@ -1010,7 +981,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   function loop() {
     if (stopped) return
-    if (!document.hidden && enabled) draw()
+    if (!document.hidden && enabled && !immersive.isActive) draw()
     drawTimer = window.setTimeout(loop, nextDrawDelay())
   }
 
@@ -1128,6 +1099,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
         .addTo(map)
     }
     marker.setLngLat(shown(a, Date.now())).setRotation(a.track ?? 0)
+    marker.getElement().style.visibility = immersive.isActive ? 'hidden' : ''
     markerFrame = requestAnimationFrame(markerLoop)
   }
 
@@ -1138,7 +1110,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     if (!hex) {
       extra = undefined
       resetDetails()
-      immersive.close() // keeps wants3d, so the next aircraft opens in 3D again
+      immersive.stop() // keeps wants3d, so the next aircraft opens in 3D again
     } else {
       const picked = find(hex)
       if (picked) {
@@ -1147,7 +1119,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       }
       loadDetails(hex)
       markerFrame = requestAnimationFrame(markerLoop)
-      if (wants3d) immersive.open()
+      if (wants3d) immersive.start()
     }
     refreshUi()
     draw()
@@ -1317,8 +1289,15 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   }
 
   const onClick = (e: { point: { x: number; y: number } }) => {
+    if (immersive.consumeDrag()) return
     const hex = hitAt(e.point)
     if (hex) return select(hex)
+    // the selected plane is a marker, not in the layer: a click on it must not deselect it
+    const sel = find(selected)
+    if (sel) {
+      const p = map.project(shown(sel, Date.now()))
+      if (Math.hypot(p.x - e.point.x, p.y - e.point.y) < 20) return
+    }
     const ap = airports.hit(e.point)
     if (ap) {
       select(undefined)
@@ -1368,7 +1347,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   const onKey = (e: KeyboardEvent) => {
     if (e.key === 'Escape') {
-      if (immersive.isOpen) return closeImmersive()
+      if (immersive.isActive) return closeImmersive()
       if (selected) select(undefined)
       if (airportSel) selectAirport(undefined)
     }

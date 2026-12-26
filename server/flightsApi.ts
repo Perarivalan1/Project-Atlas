@@ -12,12 +12,10 @@
 // de-duplicates simultaneous requests, remembers positions to build tracks, and backs off on errors.
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin } from 'vite'
-import { Redis } from '@upstash/redis'
+import { gunzipSync } from 'node:zlib'
 
 export interface FlightsConfig {
   adsbLolUrl: string
-  redisUrl?: string
-  redisToken?: string
   adsbLolApiKey?: string
   adsbdbUrl: string
   commonsUrl: string
@@ -132,11 +130,10 @@ export function readConfig(env: Record<string, string | undefined>, _cwd: string
   const url = (v: string | undefined, fallback: string) => (v?.trim() || fallback).replace(/\/+$/, '')
   return {
     adsbLolUrl: url(env.ADSBLOL_URL, 'https://api.adsb.lol/v2'),
-    redisUrl: env.UPSTASH_REDIS_REST_URL?.trim().replace(/\/+$/, '') || undefined,
     adsbLolApiKey: env.ADSBLOL_API_KEY?.trim() || undefined,
     adsbdbUrl: url(env.ADSBDB_URL, 'https://api.adsbdb.com/v0'),
     commonsUrl: url(env.COMMONS_API_URL, 'https://commons.wikimedia.org/w/api.php'),
-    traceUrl: url(env.ADSBLOL_TRACE_URL, 'https://adsb.lol/data/traces'),
+    traceUrl: url(env.ADSBLOL_TRACE_URL, 'https://globe.adsb.lol/data/traces'),
     adsbFiUrl: url(env.ADSBFI_URL, 'https://opendata.adsb.fi/api/v3'),
     metarUrl: url(env.METAR_URL, 'https://aviationweather.gov/api/data/metar'),
     // Keep the browser and shared snapshot cache on a 60-second refresh by default.
@@ -354,6 +351,7 @@ export function createFlightsHandler(cfg: FlightsConfig) {
     try {
       const r = await fetch(target, {
         headers: {
+          referer: 'https://globe.adsb.lol/',
           accept: 'application/json',
           'user-agent': USER_AGENT,
           ...(cfg.adsbLolApiKey ? { 'x-api-key': cfg.adsbLolApiKey } : {}),
@@ -364,7 +362,10 @@ export function createFlightsHandler(cfg: FlightsConfig) {
         await r.body?.cancel()
         return { status: r.status }
       }
-      return { status: r.status, body: await r.json() }
+      // trace files can arrive gzipped without saying so in the headers
+      let raw = Buffer.from(await r.arrayBuffer())
+      if (raw[0] === 0x1f && raw[1] === 0x8b) raw = gunzipSync(raw)
+      return { status: r.status, body: JSON.parse(raw.toString('utf8')) }
     } catch (e) {
       return { status: 0, error: causeOf(e).replace(/[() ]/g, '') || 'failed' }
     }
