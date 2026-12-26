@@ -4,8 +4,29 @@ import { splitAtAntimeridian } from './flightGeo'
 import type { SkyFrame } from './flightSky'
 
 const ID = 'atlas-path-2d'
+const GLOW_ID = 'atlas-path-2d-glow'
 const ZOOM = 8.5
-const COLOURS = ['#ff6a1f', '#ffe600', '#35f06a', '#16d9ff', '#c45cff'] // every 10,000 ft
+
+const STOPS: Array<[number, [number, number, number]]> = [
+  [0, [255, 106, 31]],
+  [10000, [255, 230, 0]],
+  [20000, [53, 240, 106]],
+  [30000, [22, 217, 255]],
+  [40000, [196, 92, 255]],
+]
+
+function altHex(ft: number): string {
+  const clamped = Math.max(0, Math.min(40000, ft))
+  let i = STOPS.findIndex(([f]) => clamped <= f)
+  if (i <= 0) {
+    const [r, g, b] = STOPS[0][1]
+    return `rgb(${r},${g},${b})`
+  }
+  const [f0, a] = STOPS[i - 1]
+  const [f1, b] = STOPS[i]
+  const k = (clamped - f0) / (f1 - f0)
+  return `rgb(${Math.round(a[0] + (b[0] - a[0]) * k)},${Math.round(a[1] + (b[1] - a[1]) * k)},${Math.round(a[2] + (b[2] - a[2]) * k)})`
+}
 
 export function createFollow2d(map: MapLibreMap, getFrame: () => SkyFrame | null) {
   let raf = 0
@@ -14,16 +35,29 @@ export function createFollow2d(map: MapLibreMap, getFrame: () => SkyFrame | null
   let drag: number | undefined
   let dragged = 0
   map.addSource(ID, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } })
-  map.addLayer({ id: ID, type: 'line', source: ID, paint: { 'line-color': ['get', 'colour'], 'line-width': 2.5 } })
+  map.addLayer({
+    id: GLOW_ID,
+    type: 'line',
+    source: ID,
+    layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': ['get', 'colour'], 'line-width': 7.5, 'line-opacity': 0.28, 'line-blur': 3 },
+  })
+  map.addLayer({
+    id: ID,
+    type: 'line',
+    source: ID,
+    layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': ['get', 'colour'], 'line-width': 2.6, 'line-opacity': 0.96 },
+  })
 
   function path(f: SkyFrame | null) {
-    const key = f ? `${f.trailKey}:${f.lon.toFixed(3)}:${f.lat.toFixed(3)}` : ''
+    const key = f ? `${f.trailKey}:${f.lon.toFixed(4)}:${f.lat.toFixed(4)}` : ''
     if (key === drawn) return
     drawn = key
     const points: SkyFrame['trail'] = f ? [...f.trail, [f.lon, f.lat, f.altFt]] : []
     const features = points.slice(1).flatMap((b, i) => {
       const a = points[i]
-      const colour = COLOURS[Math.max(0, Math.min(4, Math.round(b[2] / 10000)))]
+      const colour = altHex((a[2] + b[2]) / 2)
       return splitAtAntimeridian([[a[0], a[1]], [b[0], b[1]]]).map((coordinates) => ({
         type: 'Feature' as const,
         properties: { colour },
@@ -119,6 +153,7 @@ export function createFollow2d(map: MapLibreMap, getFrame: () => SkyFrame | null
       window.removeEventListener('pointerup', up)
       window.removeEventListener('pointercancel', up)
       if (map.style && map.getLayer(ID)) map.removeLayer(ID)
+      if (map.style && map.getLayer(GLOW_ID)) map.removeLayer(GLOW_ID)
       if (map.style && map.getSource(ID)) map.removeSource(ID)
     },
   }

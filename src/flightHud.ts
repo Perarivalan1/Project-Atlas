@@ -1,16 +1,20 @@
-// Flight controls and aircraft panel for ATLAS. Plain DOM, mounted inside the map
-// container, so it needs no changes to React components.
+// Flight controls for ATLAS:
+//   - Standalone search bar (top-left below the ATLAS wordmark)
+//   - Standalone layers/toggles dock (bottom-left)
+// Plain DOM mounted inside the map container.
 export type Dot = 'green' | 'yellow' | 'red' | 'grey'
 
 export interface HudState {
   enabled: boolean
+  airportsAll: boolean
+  weatherOn: boolean
+  satsOn: boolean
   dot: Dot
   text: string
   count: number
   shown: number
   updated: string | null
   note: string | null
-  /** where the positions come from: 'adsb.lol' or 'adsb.fi' */
   source?: string
 }
 
@@ -29,51 +33,74 @@ export interface Hud {
 
 export interface HudHandlers {
   onToggle(on: boolean): void
+  onToggleAirports(on: boolean): void
+  onToggleWeather(on: boolean): void
+  onToggleSatellites(on: boolean): void
   onSearch(q: string): void
   onClose(): void
 }
 
 const CSS = `
-.atlas-flights{position:absolute;left:16px;bottom:16px;z-index:5;width:min(288px,calc(100vw - 32px));
-  display:flex;flex-direction:column;gap:8px;font:12px/1.45 system-ui,-apple-system,sans-serif;color:#aab4c0}
+/* Standalone floating search bar */
+.atlas-search{position:absolute;left:22px;top:64px;z-index:6;width:min(268px,calc(100vw - 170px));
+  font:12px/1.4 "Inter",system-ui,-apple-system,sans-serif}
+.atlas-search *{box-sizing:border-box}
+.atlas-search form{position:relative;display:flex;align-items:center}
+.atlas-search svg{position:absolute;left:12px;width:13px;height:13px;color:#64748b;pointer-events:none}
+.atlas-search input{width:100%;height:36px;border-radius:99px;border:1px solid rgba(255,255,255,.09);
+  background:rgba(8,12,20,.72);backdrop-filter:blur(22px) saturate(150%);-webkit-backdrop-filter:blur(22px) saturate(150%);
+  color:#f1f5f9;padding:0 14px 0 34px;font:500 11.5px "Inter",system-ui,sans-serif;letter-spacing:.03em;text-transform:uppercase;
+  box-shadow:0 8px 28px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.04);transition:border-color .18s ease,background .18s ease}
+.atlas-search input:focus{border-color:rgba(56,189,248,.5);background:rgba(10,16,28,.86);outline:none}
+.atlas-search input::placeholder{text-transform:none;letter-spacing:0;color:#64748b}
+.atlas-search .af-msg{margin:6px 0 0 12px;font-size:10.5px;color:#fbbf24;text-shadow:0 1px 4px rgba(0,0,0,.9)}
+
+/* Standalone layer toggles dock */
+.atlas-flights{position:absolute;left:22px;bottom:20px;z-index:5;width:min(212px,calc(100vw - 88px));
+  display:flex;flex-direction:column;gap:8px;font:12px/1.4 "Inter",system-ui,-apple-system,sans-serif;color:#94a3b8}
 .atlas-flights *{box-sizing:border-box}
-.atlas-flights .af-card{background:rgba(7,11,17,.86);border:1px solid rgba(255,255,255,.08);border-radius:10px;
-  padding:10px 12px}
-.atlas-flights .af-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.atlas-flights .af-title{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:#e6edf3}
-.atlas-flights .af-status{display:flex;align-items:center;gap:7px;margin-top:8px;color:#cbd5e1}
-.atlas-flights .af-dot{width:8px;height:8px;border-radius:50%;flex:none;background:#64748b}
-.atlas-flights .af-dot[data-dot=green]{background:#34d399;box-shadow:0 0 6px #34d39988}
-.atlas-flights .af-dot[data-dot=yellow]{background:#fbbf24;box-shadow:0 0 6px #fbbf2488}
-.atlas-flights .af-dot[data-dot=red]{background:#f87171;box-shadow:0 0 6px #f8717188}
-.atlas-flights .af-meta{margin-top:2px;white-space:pre-line;color:#7c8794;font-variant-numeric:tabular-nums}
-.atlas-flights .af-note{margin-top:6px;color:#7c8794}
-.atlas-flights .af-switch{width:32px;height:18px;border-radius:9px;border:1px solid rgba(255,255,255,.14);background:#1a222c;
-  position:relative;cursor:pointer;padding:0;transition:background .15s}
-.atlas-flights .af-switch::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;
-  background:#8b97a5;transition:transform .15s,background .15s}
-.atlas-flights .af-switch[aria-checked=true]{background:#14506b}
-.atlas-flights .af-switch[aria-checked=true]::after{transform:translateX(14px);background:#e6edf3}
-.atlas-flights .af-switch:focus-visible,.atlas-flights input:focus-visible,.atlas-flights .af-close:focus-visible{outline:2px solid #4cc9f0;outline-offset:2px}
-.atlas-flights form{margin-top:10px}
-.atlas-flights input{width:100%;height:30px;border-radius:6px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.04);
-  color:#e6edf3;padding:0 9px;font:inherit;text-transform:uppercase}
-.atlas-flights input::placeholder{text-transform:none;color:#6b7683}
-.atlas-flights .af-msg{margin-top:5px;color:#fbbf24;min-height:0}
-.atlas-flights .af-foot{margin-top:8px;font-size:10px;color:#5d6875}
-.atlas-flights .af-foot a{color:inherit}
-.atlas-flights .af-close{background:none;border:0;color:#8b97a5;font-size:18px;line-height:1;cursor:pointer;padding:0 2px}
-.atlas-flights .af-close:hover{color:#e6edf3}
-.atlas-flights .af-h{font-size:15px;color:#e6edf3;letter-spacing:.04em;font-weight:600}
+.atlas-flights .af-card{background:rgba(8,12,20,.72);backdrop-filter:blur(22px) saturate(150%);-webkit-backdrop-filter:blur(22px) saturate(150%);
+  border:1px solid rgba(255,255,255,.09);border-radius:16px;padding:11px 13px;
+  box-shadow:0 12px 36px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.04)}
+.atlas-flights .af-head-lbl{font-size:9px;font-weight:600;letter-spacing:.18em;text-transform:uppercase;color:#64748b;margin-bottom:8px}
+.atlas-flights .af-toggles{display:flex;flex-direction:column;gap:7px}
+.atlas-flights .af-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.atlas-flights .af-title{font-size:11px;font-weight:500;letter-spacing:.03em;color:#e2e8f0}
+.atlas-flights .af-switch{width:32px;height:17px;border-radius:99px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.06);
+  position:relative;cursor:pointer;padding:0;transition:background .18s ease,border-color .18s ease}
+.atlas-flights .af-switch::after{content:"";position:absolute;top:2px;left:2px;width:11px;height:11px;border-radius:50%;
+  background:#64748b;transition:transform .2s cubic-bezier(.22,1,.36,1),background .18s ease}
+.atlas-flights .af-switch[aria-checked=true]{background:rgba(56,189,248,.22);border-color:rgba(56,189,248,.5)}
+.atlas-flights .af-switch[aria-checked=true]::after{transform:translateX(15px);background:#7dd3fc}
+.atlas-flights .af-switch:focus-visible,.atlas-search input:focus-visible,.atlas-flights .af-close:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+.atlas-flights .af-divider{height:1px;background:rgba(255,255,255,.07);margin:9px 0 7px}
+.atlas-flights .af-status{display:flex;align-items:center;gap:6px;font-size:10.5px;color:#cbd5e1}
+.atlas-flights .af-dot{width:6px;height:6px;border-radius:50%;flex:none;background:#64748b}
+.atlas-flights .af-dot[data-dot=green]{background:#34d399;box-shadow:0 0 8px rgba(52,211,153,.75)}
+.atlas-flights .af-dot[data-dot=yellow]{background:#fbbf24;box-shadow:0 0 8px rgba(251,191,36,.7)}
+.atlas-flights .af-dot[data-dot=red]{background:#f87171;box-shadow:0 0 8px rgba(248,113,113,.7)}
+.atlas-flights .af-meta{margin-top:3px;font:10px/1.45 "JetBrains Mono",ui-monospace,monospace;color:#64748b;font-variant-numeric:tabular-nums;white-space:pre-line}
+.atlas-flights .af-foot{margin-top:6px;font-size:9px;letter-spacing:.03em;color:#475569}
+.atlas-flights .af-foot a{color:#64748b;text-decoration:none}
+.atlas-flights .af-foot a:hover{color:#94a3b8}
+.atlas-flights .af-close{background:none;border:0;color:#64748b;font-size:18px;line-height:1;cursor:pointer;padding:0 2px}
+.atlas-flights .af-close:hover{color:#e2e8f0}
+.atlas-flights .af-h{font-size:14px;color:#f1f5f9;letter-spacing:.04em;font-weight:600}
 .atlas-flights dl{margin:8px 0 0;display:grid;grid-template-columns:auto 1fr;gap:3px 12px}
-.atlas-flights dt{color:#7c8794}
-.atlas-flights dd{margin:0;color:#dbe4ee;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.atlas-flight-tip .maplibregl-popup-content{background:rgba(7,11,17,.92);color:#dbe4ee;border:1px solid rgba(255,255,255,.1);
-  border-radius:6px;padding:6px 9px;font:12px/1.4 system-ui,sans-serif;white-space:pre-line;pointer-events:none}
+.atlas-flights dt{color:#64748b}
+.atlas-flights dd{margin:0;color:#e2e8f0;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.atlas-flights .af-note{margin-top:5px;font-size:10px;color:#64748b}
+.atlas-flight-tip .maplibregl-popup-content{background:rgba(8,12,20,.88);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  color:#e2e8f0;border:1px solid rgba(255,255,255,.1);border-radius:10px;padding:7px 10px;
+  font:500 11.5px/1.45 "JetBrains Mono",ui-monospace,monospace;white-space:pre-line;pointer-events:none;box-shadow:0 8px 24px rgba(0,0,0,.45)}
 .atlas-flight-tip .maplibregl-popup-tip{display:none}
-@media(max-width:600px){.atlas-flights{left:8px;bottom:8px;width:min(230px,calc(100vw - 16px))}
-  .atlas-flights .af-card{padding:8px 10px}.atlas-flights .af-meta,.atlas-flights .af-note{display:none}
-  .atlas-flights input{font-size:16px;height:36px}}
+@media(max-width:640px){
+  .atlas-search{left:12px;top:max(54px,calc(env(safe-area-inset-top) + 46px));width:calc(100vw - 24px)}
+  .atlas-search input{font-size:16px;height:40px}
+  .atlas-flights{left:12px;bottom:max(14px,env(safe-area-inset-bottom));width:168px}
+  .atlas-flights .af-card{padding:9px 11px;border-radius:14px}
+  .atlas-flights .af-meta,.atlas-flights .af-foot{display:none}
+}
 `
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -86,11 +113,42 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: 
 export function createFlightHud(container: HTMLElement, h: HudHandlers): Hud {
   const style = el('style')
   style.textContent = CSS
-  document.head.appendChild(style)
+  document.head.append(style)
 
+  // --- Standalone Search Bar ---
+  const searchWrap = el('div', 'atlas-search')
+  const form = el('form')
+  const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  icon.setAttribute('viewBox', '0 0 24 24')
+  icon.setAttribute('fill', 'none')
+  icon.setAttribute('stroke', 'currentColor')
+  icon.setAttribute('stroke-width', '2')
+  icon.setAttribute('stroke-linecap', 'round')
+  const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle')
+  circle.setAttribute('cx', '11')
+  circle.setAttribute('cy', '11')
+  circle.setAttribute('r', '7')
+  const line = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+  line.setAttribute('d', 'm20 20-3.5-3.5')
+  icon.append(circle, line)
+
+  const input = el('input')
+  input.type = 'search'
+  input.placeholder = 'Search flight, hex or airport'
+  input.setAttribute('aria-label', 'Search aircraft or airport')
+  input.autocomplete = 'off'
+  input.maxLength = 20
+  form.append(icon, input)
+  form.addEventListener('submit', (e) => {
+    e.preventDefault()
+    h.onSearch(input.value)
+  })
+  const msg = el('div', 'af-msg')
+  searchWrap.append(form, msg)
+
+  // --- Standalone Toggles Dock ---
   const root = el('div', 'atlas-flights')
 
-  // Aircraft panel (hidden until something is selected)
   const panel = el('div', 'af-card')
   panel.hidden = true
   const panelHead = el('div', 'af-row')
@@ -104,60 +162,60 @@ export function createFlightHud(container: HTMLElement, h: HudHandlers): Hud {
   const panelNote = el('div', 'af-note')
   panel.append(panelHead, panelList, panelNote)
 
-  // Controls
   const card = el('div', 'af-card')
-  const head = el('div', 'af-row')
-  const toggle = el('button', 'af-switch')
-  toggle.type = 'button'
-  toggle.setAttribute('role', 'switch')
-  toggle.setAttribute('aria-label', 'Show flights')
-  toggle.setAttribute('aria-checked', 'true')
-  toggle.addEventListener('click', () => h.onToggle(toggle.getAttribute('aria-checked') !== 'true'))
-  head.append(el('div', 'af-title', 'Flights'), toggle)
+  card.append(el('div', 'af-head-lbl', 'Layers'))
 
+  const makeRow = (label: string, aria: string, initial: boolean, onClick: (next: boolean) => void) => {
+    const row = el('div', 'af-row')
+    const sw = el('button', 'af-switch')
+    sw.type = 'button'
+    sw.setAttribute('role', 'switch')
+    sw.setAttribute('aria-label', aria)
+    sw.setAttribute('aria-checked', String(initial))
+    sw.addEventListener('click', () => onClick(sw.getAttribute('aria-checked') !== 'true'))
+    row.append(el('div', 'af-title', label), sw)
+    return { row, sw }
+  }
+
+  const flightsSw = makeRow('Flights', 'Show live flights', true, (n) => h.onToggle(n))
+  const airportsSw = makeRow('Airports', 'Show all airports', false, (n) => h.onToggleAirports(n))
+  const weatherSw = makeRow('Weather', 'Show live weather', false, (n) => h.onToggleWeather(n))
+  const satsSw = makeRow('Satellites', 'Show live satellites', false, (n) => h.onToggleSatellites(n))
+
+  const toggles = el('div', 'af-toggles')
+  toggles.append(flightsSw.row, airportsSw.row, weatherSw.row, satsSw.row)
+
+  const divider = el('div', 'af-divider')
   const status = el('div', 'af-status')
   const dot = el('span', 'af-dot')
   dot.dataset.dot = 'grey'
   const statusText = el('span')
   status.append(dot, statusText)
   const meta = el('div', 'af-meta')
-  const note = el('div', 'af-note')
-
-  const form = el('form')
-  const input = el('input')
-  input.type = 'search'
-  input.placeholder = 'Flight, hex or airport'
-  input.setAttribute('aria-label', 'Search aircraft')
-  input.autocomplete = 'off'
-  input.maxLength = 20
-  form.append(input)
-  form.addEventListener('submit', (e) => {
-    e.preventDefault()
-    h.onSearch(input.value)
-  })
-  const msg = el('div', 'af-msg')
   const foot = el('div', 'af-foot')
-  foot.append('Source: ')
-  const link = el('a', undefined, 'adsb.lol')
-  link.href = 'https://adsb.lol'
+  foot.append('Feed: ')
+  const link = el('a', undefined, 'OpenSky')
+  link.href = 'https://opensky-network.org'
   link.target = '_blank'
   link.rel = 'noreferrer'
   foot.append(link)
 
-  card.append(head, status, meta, note, form, msg, foot)
+  card.append(toggles, divider, status, meta, foot)
   root.append(panel, card)
-  container.appendChild(root)
+  container.append(searchWrap, root)
 
   return {
     setState(s) {
-      toggle.setAttribute('aria-checked', String(s.enabled))
+      flightsSw.sw.setAttribute('aria-checked', String(s.enabled))
+      airportsSw.sw.setAttribute('aria-checked', String(s.airportsAll))
+      weatherSw.sw.setAttribute('aria-checked', String(s.weatherOn))
+      satsSw.sw.setAttribute('aria-checked', String(s.satsOn))
       dot.dataset.dot = s.dot
       statusText.textContent = s.text
-      meta.textContent = !s.enabled || !s.updated ? '' : `${s.count.toLocaleString()} aircraft · ${s.shown.toLocaleString()} in view\nUpdated ${s.updated}`
-      note.textContent = s.note ?? ''
+      meta.textContent = !s.enabled || !s.updated ? '' : `${s.count.toLocaleString()} live · ${s.shown.toLocaleString()} in view`
       if (s.source && link.textContent !== s.source) {
         link.textContent = s.source
-        link.href = s.source === 'adsb.fi' ? 'https://adsb.fi' : 'https://adsb.lol'
+        link.href = s.source.includes('adsb.fi') ? 'https://adsb.fi' : s.source.includes('OpenSky') ? 'https://opensky-network.org' : 'https://adsb.lol'
       }
     },
     showPanel(p) {
@@ -174,6 +232,7 @@ export function createFlightHud(container: HTMLElement, h: HudHandlers): Hud {
       msg.textContent = m ?? ''
     },
     destroy() {
+      searchWrap.remove()
       root.remove()
       style.remove()
     },

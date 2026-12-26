@@ -22,6 +22,10 @@ export interface FlightsConfig {
   traceUrl: string
   metarUrl: string
   adsbFiUrl: string
+  airplanesLiveUrl: string
+  openskyUrl: string
+  openskyUser?: string
+  openskyPass?: string
   pollMs: number // how long a snapshot stays fresh (also the browser's poll interval)
 }
 
@@ -45,7 +49,7 @@ export type WorldRow = [
 interface Snapshot {
   time: number // snapshot time, unix seconds
   rows: WorldRow[]
-  provider: 'adsb.lol' | 'adsb.fi'
+  provider: string
 }
 
 export interface Airport {
@@ -135,6 +139,10 @@ export function readConfig(env: Record<string, string | undefined>, _cwd: string
     commonsUrl: url(env.COMMONS_API_URL, 'https://commons.wikimedia.org/w/api.php'),
     traceUrl: url(env.ADSBLOL_TRACE_URL, 'https://globe.adsb.lol/data/traces'),
     adsbFiUrl: url(env.ADSBFI_URL, 'https://opendata.adsb.fi/api/v3'),
+    airplanesLiveUrl: url(env.AIRPLANESLIVE_URL, 'https://api.airplanes.live/v2'),
+    openskyUrl: url(env.OPENSKY_URL, 'https://opensky-network.org/api'),
+    openskyUser: env.OPENSKY_USERNAME?.trim() || undefined,
+    openskyPass: env.OPENSKY_PASSWORD?.trim() || undefined,
     metarUrl: url(env.METAR_URL, 'https://aviationweather.gov/api/data/metar'),
     // Keep the browser and shared snapshot cache on a 60-second refresh by default.
     pollMs: Math.max(10, num(env.FLIGHTS_POLL_SECONDS, 60)) * 1000,
@@ -275,9 +283,11 @@ function parseRetryAfter(res: Response): number | undefined {
 export function createFlightsHandler(cfg: FlightsConfig) {
   // Live positions: back off briefly (15 s, doubling to 2 min) so one rate-limit hit never means long silence
   const lol = { ...newGuard('adsb.lol'), baseMs: 15_000, maxMs: 120_000 }
-  // Backup for live positions, used while adsb.lol refuses (rate limit etc.). Same data format.
+  // Backup for live positions, used alongside adsb.lol. Same data format.
   const fi = { ...newGuard('adsb.fi'), baseMs: 15_000, maxMs: 120_000 }
-  const worldGuard = newGuard('flights') // never blocks: the two providers have their own guards
+  const aLive = { ...newGuard('airplanes.live'), baseMs: 15_000, maxMs: 120_000 }
+  const osky = { ...newGuard('OpenSky'), baseMs: 30_000, maxMs: 300_000 }
+  const worldGuard = newGuard('flights') // never blocks: the providers have their own guards
   const adsbdb = newGuard('adsbdb')
   const commons = newGuard('Wikimedia Commons')
   const traces = newGuard('adsb.lol traces')
@@ -458,31 +468,152 @@ export function createFlightsHandler(cfg: FlightsConfig) {
   }
 
   interface Provider {
-    name: 'adsb.lol' | 'adsb.fi'
+    name: string
     guard: Guard
     gapMs: number
     point: (la: number, lo: number) => string
   }
-  const PRIMARY: Provider = { name: 'adsb.lol', guard: lol, gapMs: 350, point: (la, lo) => `${cfg.adsbLolUrl}/point/${la.toFixed(3)}/${lo.toFixed(3)}/250` }
+  const PRIMARY: Provider = { name: 'adsb.lol', guard: lol, gapMs: 300, point: (la, lo) => `${cfg.adsbLolUrl}/point/${la.toFixed(3)}/${lo.toFixed(3)}/250` }
+  const AIRPLANES_LIVE: Provider = { name: 'airplanes.live', guard: aLive, gapMs: 1050, point: (la, lo) => `${cfg.airplanesLiveUrl}/point/${la.toFixed(3)}/${lo.toFixed(3)}/250` }
   // adsb.fi allows 1 request per second
   const BACKUP: Provider = { name: 'adsb.fi', guard: fi, gapMs: 1150, point: (la, lo) => `${cfg.adsbFiUrl}/lat/${la.toFixed(3)}/lon/${lo.toFixed(3)}/dist/250` }
 
-  /** Live positions: adsb.lol first; while it refuses, adsb.fi. Each has its own back-off. */
+  /** Converts OpenSky Network anonymous /states/all array into compact WorldRow entries (worldwide coverage!). */
+  function toRowOpenSky(s: unknown, snapshotTime: number): WorldRow | null {
+    if (!Array.isArray(s) || s.length < 12) return null
+    const hex = typeof s[0] === 'string' ? s[0].toLowerCase() : ''
+    const lat = num(s[6])
+    const lon = num(s[5])
+    if (!/^[0-9a-f]{6}$/.test(hex) || lat === null || lon === null || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null
+    const ground = s[8] === true
+    const baroM = num(s[7])
+    const geoM = num(s[13])
+    const altM = baroM ?? geoM
+    const velMs = num(s[9])
+    const track = num(s[10])
+    const vrMs = num(s[11])
+    const lastPos = num(s[3]) ?? num(s[4]) ?? snapshotTime
+    const age = Math.max(0, Math.round(snapshotTime - lastPos))
+    if (age > 180) return null
+    return [
+      hex,
+      text(s[1], 8) ?? '',
+      round(lat, 4),
+      round(lon, 4),
+      ground || altM === null ? null : round(altM * 3.28084),
+      ground ? 1 : 0,
+      velMs === null ? null : round(velMs * 1.94384),
+      track === null ? null : round(track),
+      vrMs === null ? null : round(vrMs * 196.85),
+      text(s[14], 4),
+      'OpenSky',
+      age,
+      text(s[2], 40) ?? '',
+    ]
+  }
+
+  /** Fetches true worldwide live aircraft positions from OpenSky Network (anonymous or free account). */
+  async function fetchOpenSkyWorld(): Promise<Snapshot> {
+    let res: Response
+    try {
+      const auth =
+        cfg.openskyUser && cfg.openskyPass
+          ? { authorization: `Basic ${Buffer.from(`${cfg.openskyUser}:${cfg.openskyPass}`).toString('base64')}` }
+          : {}
+      res = await fetch(`${cfg.openskyUrl}/states/all`, {
+        headers: { accept: 'application/json', 'user-agent': USER_AGENT, ...auth },
+        signal: AbortSignal.timeout(12_000),
+      })
+    } catch (e) {
+      const timedOut = e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
+      return fail(osky, { kind: timedOut ? 'timeout' : 'network', message: 'OpenSky unreachable' }, true)
+    }
+    if (res.status === 429) {
+      await res.body?.cancel()
+      return fail(osky, { kind: 'rate_limited', message: 'OpenSky rate limit reached', retryAfter: Math.min(parseRetryAfter(res) ?? 120, 900) }, true)
+    }
+    if (!res.ok) {
+      await res.body?.cancel()
+      return fail(osky, { kind: 'upstream_error', message: `OpenSky error (${res.status})` }, true)
+    }
+    const body = (await res.json()) as { time?: unknown; states?: unknown } | null
+    if (!Array.isArray(body?.states)) return fail(osky, { kind: 'invalid_response', message: 'OpenSky sent invalid data' }, true)
+    const time = Math.floor(num(body.time) ?? Date.now() / 1000)
+    const rows: WorldRow[] = []
+    for (const s of body.states) {
+      const r = toRowOpenSky(s, time)
+      if (r) rows.push(r)
+    }
+    succeed(osky)
+    record(time, rows)
+    return { time, rows, provider: 'OpenSky' }
+  }
+
+  /** Live positions: merges multiple free sources (adsb.lol + airplanes.live + adsb.fi + OpenSky worldwide), keeping the freshest report per aircraft. */
   async function fetchRegion(lat: number, lon: number, circles: number): Promise<Snapshot> {
+    const merged = new Map<string, WorldRow>()
+    const usedProviders: string[] = []
+    let latestTime = Math.floor(Date.now() / 1000)
     let firstInfo: ErrorInfo | undefined
-    for (const prov of [PRIMARY, BACKUP]) {
-      if (prov.guard.blockedUntil > Date.now() && prov.guard.blockInfo) {
-        firstInfo ??= { ...prov.guard.blockInfo, retryAfter: Math.ceil((prov.guard.blockedUntil - Date.now()) / 1000) }
-        continue
-      }
-      try {
-        return await fetchLolRegion(lat, lon, circles, prov)
-      } catch (e) {
-        if (!(e instanceof FlightsError)) throw e
-        firstInfo ??= e.info
+
+    const absorb = (snap: Snapshot) => {
+      usedProviders.push(snap.provider)
+      if (snap.time > latestTime) latestTime = snap.time
+      for (const r of snap.rows) {
+        const existing = merged.get(r[0])
+        // Always keep the freshest report (smallest ageS); prefer higher-precision ADS-B over OpenSky on ties
+        if (!existing || r[11] < existing[11] || (r[11] === existing[11] && existing[10] === 'OpenSky' && r[10] !== 'OpenSky')) {
+          merged.set(r[0], r)
+        }
       }
     }
-    throw new FlightsError(firstInfo ?? { kind: 'upstream_error', message: 'No flight data source available' })
+
+    const tasks: Array<Promise<Snapshot | null>> = []
+
+    // 1. On wide/globe view, pull true worldwide live aircraft from OpenSky Network (cached for 25s)
+    if (circles > 1 && osky.blockedUntil <= Date.now()) {
+      tasks.push(
+        cached('osky:all', 25_000, osky, () => fetchOpenSkyWorld())
+          .then((r) => r.entry.value)
+          .catch(() => null),
+      )
+    }
+
+    // 2. Pull high-density regional ADS-B from the first healthy provider + secondary backup in parallel when zoomed in
+    const regional = async (): Promise<Snapshot | null> => {
+      for (const prov of [PRIMARY, AIRPLANES_LIVE, BACKUP]) {
+        if (prov.guard.blockedUntil > Date.now() && prov.guard.blockInfo) {
+          firstInfo ??= { ...prov.guard.blockInfo, retryAfter: Math.ceil((prov.guard.blockedUntil - Date.now()) / 1000) }
+          continue
+        }
+        try {
+          return await fetchLolRegion(lat, lon, circles, prov)
+        } catch (e) {
+          if (e instanceof FlightsError) firstInfo ??= e.info
+        }
+      }
+      return null
+    }
+    tasks.push(regional())
+
+    // 3. When zoomed in (single circle), also cross-fill from airplanes.live so regional accuracy & coverage are maximized
+    if (circles <= 1 && aLive.blockedUntil <= Date.now()) {
+      tasks.push(
+        fetchLolRegion(lat, lon, 1, AIRPLANES_LIVE).catch(() => null),
+      )
+    }
+
+    const results = await Promise.all(tasks)
+    for (const snap of results) if (snap && snap.rows.length) absorb(snap)
+
+    if (!merged.size) {
+      throw new FlightsError(firstInfo ?? { kind: 'upstream_error', message: 'No flight data source available' })
+    }
+    return {
+      time: latestTime,
+      rows: [...merged.values()],
+      provider: [...new Set(usedProviders)].join(' + '),
+    }
   }
 
   async function fetchLolRegion(lat: number, lon: number, circles: number, prov: Provider = PRIMARY): Promise<Snapshot> {
@@ -610,10 +741,39 @@ export function createFlightsHandler(cfg: FlightsConfig) {
     }
   }
 
+  /** Free keyless backup lookup on hexdb.io when adsbdb has no record for an aircraft. */
+  async function hexDbAircraft(hex: string): Promise<AircraftInfo | null> {
+    try {
+      const res = await fetch(`https://hexdb.io/api/v1/aircraft/${hex.toLowerCase()}`, {
+        headers: { accept: 'application/json', 'user-agent': USER_AGENT },
+        signal: AbortSignal.timeout(6_000),
+      })
+      if (!res.ok) return null
+      const a = (await res.json()) as Record<string, unknown> | null
+      if (!a) return null
+      const out: AircraftInfo = {}
+      const reg = text(a.Registration, 12)
+      const type = text(a.Type, 60)
+      const icaoType = text(a.ICAOTypeCode, 8)
+      const manufacturer = text(a.Manufacturer, 40)
+      const owner = text(a.RegisteredOwners, 80)
+      if (reg) out.registration = reg
+      if (type) out.type = type
+      if (icaoType) out.icaoType = icaoType
+      if (manufacturer) out.manufacturer = manufacturer
+      if (owner) out.owner = owner
+      return Object.keys(out).length ? out : null
+    } catch {
+      return null
+    }
+  }
+
   const aircraftInfo = (hex: string) =>
-    cached(`ac:${hex}`, 24 * 3600_000, adsbdb, async () =>
-      toAircraft(await getJson(adsbdb, `${cfg.adsbdbUrl}/aircraft/${hex}`)),
-    )
+    cached(`ac:${hex}`, 24 * 3600_000, adsbdb, async () => {
+      const primary = toAircraft(await getJson(adsbdb, `${cfg.adsbdbUrl}/aircraft/${hex}`).catch(() => null))
+      if (primary) return primary
+      return hexDbAircraft(hex)
+    })
   const routeInfo = (callsign: string) =>
     cached(`rt:${callsign}`, 3600_000, adsbdb, async () =>
       toRoute(await getJson(adsbdb, `${cfg.adsbdbUrl}/callsign/${callsign}`)),
@@ -677,23 +837,89 @@ export function createFlightsHandler(cfg: FlightsConfig) {
     return null
   }
 
+  /** First Planespotters.net exact airframe photo by ICAO hex or registration (free public API, no key). */
+  async function planespottersPhoto(hex: string, reg: string): Promise<PhotoInfo | null> {
+    const targets: string[] = []
+    if (/^[0-9a-f]{6}$/i.test(hex)) targets.push(`https://api.planespotters.net/pub/photos/hex/${hex.toLowerCase()}`)
+    if (/^[A-Za-z0-9-]{3,12}$/.test(reg)) targets.push(`https://api.planespotters.net/pub/photos/reg/${encodeURIComponent(reg.toUpperCase())}`)
+    for (const target of targets) {
+      try {
+        const res = await fetch(target, {
+          headers: { accept: 'application/json', 'user-agent': USER_AGENT },
+          signal: AbortSignal.timeout(8_000),
+        })
+        if (!res.ok) continue
+        const body = (await res.json()) as {
+          photos?: Array<{
+            thumbnail_large?: { src?: string }
+            thumbnail?: { src?: string }
+            link?: string
+            photographer?: string
+          }>
+        } | null
+        const p = body?.photos?.[0]
+        const src = httpsUrl(p?.thumbnail_large?.src) ?? httpsUrl(p?.thumbnail?.src)
+        if (!src) continue
+        const credit = p?.photographer ? `${plain(p.photographer, 40)}, Planespotters.net` : 'Planespotters.net'
+        return { url: src, page: httpsUrl(p?.link) ?? 'https://www.planespotters.net', credit, kind: 'exact' }
+      } catch {
+        // Fall through to the next source / Commons
+      }
+    }
+    return null
+  }
+
+  /** Airport-Data.com free public thumbnail lookup by ICAO hex (no API key). */
+  async function airportDataPhoto(hex: string): Promise<PhotoInfo | null> {
+    if (!/^[0-9a-f]{6}$/i.test(hex)) return null
+    try {
+      const res = await fetch(`https://airport-data.com/api/ac_thumb.json?m=${hex.toLowerCase()}&n=1`, {
+        headers: { accept: 'application/json', 'user-agent': USER_AGENT },
+        signal: AbortSignal.timeout(8_000),
+      })
+      if (!res.ok) return null
+      const body = (await res.json()) as {
+        data?: Array<{ image?: string; link?: string; photographer?: string }>
+      } | null
+      const p = body?.data?.[0]
+      const src = typeof p?.image === 'string' && /^https?:\/\//.test(p.image) ? p.image.replace(/^http:\/\//, 'https://') : undefined
+      if (!src) return null
+      const credit = p?.photographer ? `${plain(p.photographer, 40)}, airport-data.com` : 'airport-data.com'
+      return { url: src, page: httpsUrl(p?.link) ?? 'https://airport-data.com', credit, kind: 'exact' }
+    } catch {
+      return null
+    }
+  }
+
   /**
-   * Photos for one aircraft: first a picture whose file name carries its registration (so it is
-   * this very aircraft), then a picture of the same type in the same airline's colours.
+   * Photos for one aircraft from multiple free sources:
+   *  1. Planespotters.net (by ICAO hex & registration)
+   *  2. Airport-Data.com (by ICAO hex)
+   *  3. Wikimedia Commons (exact registration -> airline + type -> aircraft type)
    */
-  async function fetchPhotos(reg: string, typeCode: string, airline: string): Promise<PhotoInfo[]> {
+  async function fetchPhotos(hex: string, reg: string, typeCode: string, airline: string): Promise<PhotoInfo[]> {
     const out: PhotoInfo[] = []
+    const push = (p: PhotoInfo | null) => {
+      if (p && !out.some((x) => x.url === p.url)) out.push(p)
+    }
+
+    const [ps, ad] = await Promise.all([planespottersPhoto(hex, reg), airportDataPhoto(hex)])
+    push(ps)
+    push(ad)
+
     const norm = (v: string) => v.toLowerCase().replace(/[^a-z0-9]/g, '')
     const regNorm = norm(reg)
-    if (regNorm.length >= 4) {
-      const exact = await commonsImage(reg, (t) => norm(t).includes(regNorm), 'exact')
-      if (exact) out.push(exact)
+    if (regNorm.length >= 4 && !out.length) {
+      push(await commonsImage(reg, (t) => norm(t).includes(regNorm), 'exact').catch(() => null))
     }
+
     const model = typeCode.toLowerCase().split(/[\s-]+/).find((w) => /\d/.test(w)) ?? ''
     const carrier = airline.toLowerCase().split(/\s+/).find((w) => w.length >= 3 && !/^(air|airlines?|airways)$/.test(w)) ?? ''
-    if (model.length >= 3 && carrier) {
-      const similar = await commonsImage(`${airline} ${model}`, (t) => t.includes(carrier) && norm(t).includes(model), 'similar')
-      if (similar && !out.some((p) => p.url === similar.url)) out.push(similar)
+    if (model.length >= 3 && carrier && !out.length) {
+      push(await commonsImage(`${airline} ${model}`, (t) => t.includes(carrier) && norm(t).includes(model), 'similar').catch(() => null))
+    }
+    if (model.length >= 3 && !out.length) {
+      push(await commonsImage(`${typeCode} aircraft`, (t) => norm(t).includes(model), 'similar').catch(() => null))
     }
     return out
   }
@@ -903,11 +1129,12 @@ export function createFlightsHandler(cfg: FlightsConfig) {
 
       if (url.pathname === '/photos') {
         const q = (k: string, max: number) => (url.searchParams.get(k) ?? '').trim().slice(0, max)
+        const hex = q('hex', 8)
         const reg = q('reg', 12)
         const type = q('type', 30)
         const airline = q('airline', 50)
-        if (!/^[A-Za-z0-9-]{3,12}$/.test(reg) && !(type && airline)) return json(res, 200, { photos: [] })
-        const r = await cached(`ph:${reg}|${type}|${airline}`.toLowerCase(), 7 * 86_400_000, commons, () => fetchPhotos(reg, type, airline))
+        if (!/^[0-9a-fA-F]{6}$/.test(hex) && !/^[A-Za-z0-9-]{3,12}$/.test(reg) && !(type && airline)) return json(res, 200, { photos: [] })
+        const r = await cached(`ph:${hex}|${reg}|${type}|${airline}`.toLowerCase(), 7 * 86_400_000, commons, () => fetchPhotos(hex, reg, type, airline))
         return json(res, 200, { photos: r.entry.value })
       }
 

@@ -13,6 +13,8 @@ import { createAirportPanel, type AirportCardData, type BoardRow, type TrafficRo
 import { createDetailPanel, type DetailData, type DetailStat } from './flightDetail'
 import { RAD, bearingDeg, clampLat, crossTrackNm, distanceNm, formatDuration, wrapLon } from './flightGeo'
 import { createFlightHud, type Dot } from './flightHud'
+import { createWeatherSystem } from './weatherSystem'
+import { createSatelliteSystem } from './satelliteSystem'
 
 const API = '/api/flights'
 const ID = 'flights'
@@ -23,7 +25,7 @@ const MAX_POSITION_AGE_S = 180 // ignore reports that were already old when rece
 const KEEP_MS = 10 * 60_000 // stop drawing data older than this
 const BLEND_MS = 2000 // glide from the old estimate to a fresh report instead of jumping
 const MAX_BACKOFF_MS = 15 * 60_000
-const NEAR_NM = 30 // how close another aircraft must be to appear beside the locked one
+const NEAR_NM = 80 // keep nearby aircraft visible beside the locked 3D flight
 const SMOOTH_ZOOM = 6 // from this zoom on (and with few aircraft in view) icons are redrawn ~30 times a second
 const SMOOTH_MAX_AIRCRAFT = 600
 const SMOOTH_FRAME_MS = 100
@@ -49,7 +51,7 @@ type WorldRow = [
   country: string,
 ]
 
-type AircraftCategory = 'commercial' | 'cargo' | 'military' | 'private' | 'unknown'
+type AircraftCategory = 'commercial' | 'cargo' | 'military' | 'jet' | 'helicopter' | 'private' | 'unknown'
 
 interface Aircraft {
   hex: string
@@ -164,44 +166,59 @@ const ICONS: Record<AircraftCategory, string> = {
   commercial: 'atlas-plane-commercial',
   cargo: 'atlas-plane-cargo',
   military: 'atlas-plane-military',
+  jet: 'atlas-plane-jet',
+  helicopter: 'atlas-plane-helicopter',
   private: 'atlas-plane-private',
   unknown: 'atlas-plane-unknown',
 }
 
 /**
- * Conservative callsign-only classification. adsb.lol rows carry no operator, so this is a visual hint rather than verified identity.
+ * Callsign + telemetry classification for visual type icons & colours.
  */
-function classifyAircraft(callsign?: string): AircraftCategory {
+function classifyAircraft(callsign?: string, alt?: number | 'ground' | null, gs?: number): AircraftCategory {
   const value = callsign?.trim().toUpperCase().replace(/\s+/g, '')
-  if (!value) return 'unknown'
 
-  // Common cargo / parcel operators. Callsign prefixes are not a guarantee of role.
-  if (/^(FDX|UPS|DHL|GTI|ABR|BOX|CLX|QY|5X|BCS|TAY|MPH|CKS|PAC|SQC|GEC|ADB|AJT|NPT|RZO)/.test(value)) {
-    return 'cargo'
+  if (value) {
+    // Helicopters / rotorcraft / air ambulance / police
+    if (/^(HEL|HLI|EMS|MED|LIFE|AIRMED|POL|CHOP|ROTOR|RESC|SAR|CG|H[0-9]{2,4})/.test(value)) {
+      return 'helicopter'
+    }
+    // Common cargo / parcel operators
+    if (/^(FDX|UPS|DHL|GTI|ABR|BOX|CLX|QY|5X|BCS|TAY|MPH|CKS|PAC|SQC|GEC|ADB|AJT|NPT|RZO|ABW|CAO|CCA9)/.test(value)) {
+      return 'cargo'
+    }
+    // Recognisable military / government callsign families
+    if (/^(RCH|REACH|SAM|SPAR|DUKE|NAVY|EVAC|TOPCAT|ASCOT|RRR|FAF|IAM|CNV|IAF|GAF|BAF|RFF|KAF|IFC|VFC)/.test(value)) {
+      return 'military'
+    }
+    // Business jet operators
+    if (/^(EJA|EJM|NJE|LXJ|VJT|XOJ|GJE|JTL|TWY|GAJ|BJS|KOW|SVW|AHO|DCA|TMC|XSR)/.test(value)) {
+      return 'jet'
+    }
+    // Common GA / private registration formats
+    if (/^(N[0-9][A-Z0-9]{1,5}|G[A-Z]{4}|C[FGI]-[A-Z0-9]{3,5}|VH-[A-Z]{3}|OE-[A-Z]{3}|D-[A-Z]{4}|F-[A-Z]{4}|VT-[A-Z]{3})$/.test(value)) {
+      return 'private'
+    }
+    // Airline-style three-letter designator followed by a flight number
+    if (/^[A-Z]{3}[0-9]{1,5}[A-Z]?$/.test(value)) return 'commercial'
   }
 
-  // A deliberately short list of recognisable military/government callsign families.
-  if (/^(RCH|REACH|SAM|SPAR|DUKE|NAVY|EVAC|TOPCAT|ASCOT|RRR|FAF|IAM|CNV|IAF)/.test(value)) {
-    return 'military'
+  // Low & slow airborne heuristic for unidentified rotorcraft
+  if (typeof alt === 'number' && alt > 80 && alt < 3500 && gs !== undefined && gs > 15 && gs < 125) {
+    return 'helicopter'
   }
-
-  // Common registration formats; not every private aircraft uses one of these.
-  if (/^(N[0-9][A-Z0-9]{1,5}|G[A-Z]{4}|C[FGI]-[A-Z0-9]{3,5}|VH-[A-Z]{3}|OE-[A-Z]{3}|D-[A-Z]{4}|F-[A-Z]{4})$/.test(value)) {
-    return 'private'
-  }
-
-  // Airline-style three-letter designator followed by a flight number.
-  if (/^[A-Z]{3}[0-9]{1,5}[A-Z]?$/.test(value)) return 'commercial'
   return 'unknown'
 }
 
-/** Draw a compact top-down SDF silhouette. All icons share a north-facing orientation. */
+/** Distinct top-down SDF silhouettes (64×64, nose up). */
 const AIRCRAFT_PATHS: Record<AircraftCategory, string> = {
   commercial: 'M32 3C34 3 35.5 7 35.5 12L35.5 24L58 40L58 45L35.5 38L35.5 50L42 55L42 60L32 57L22 60L22 55L28.5 50L28.5 38L6 45L6 40L28.5 24L28.5 12C28.5 7 30 3 32 3Z',
-  cargo: 'M32 2C35 2 36.5 7 36.5 13L36.5 25L61 39L61 46L36.5 39L36.5 51L44 55L44 61L32 58L20 61L20 55L27.5 51L27.5 39L3 46L3 39L27.5 25L27.5 13C27.5 7 29 2 32 2Z',
-  military: 'M32 3L36 20L60 39L60 44L36 36L34 48L43 57L43 60L32 56L21 60L21 57L30 48L28 36L4 44L4 39L28 20Z',
-  private: 'M32 7C34 7 35 10 35 14L35 26L52 38L52 42L35 37L35 49L40 54L40 58L32 56L24 58L24 54L29 49L29 37L12 42L12 38L29 26L29 14C29 10 30 7 32 7Z',
-  unknown: 'M32 4C34 4 35 8 35 13L35 25L57 40L57 45L35 38L35 50L41 55L41 60L32 57L23 60L23 55L29 50L29 38L7 45L7 40L29 25L29 13C29 8 30 4 32 4Z',
+  cargo: 'M32 2C35.5 2 37 7 37 13L37 24L61 38L61 46L37 39L37 51L45 55L45 61L32 58L19 61L19 55L27 51L27 39L3 46L3 38L27 24L27 13C27 7 28.5 2 32 2Z',
+  military: 'M32 3L35.5 19L59 41L59 45L36 37L34.5 47L43 56L43 60L32 55L21 60L21 56L29.5 47L28 37L5 45L5 41L28.5 19Z',
+  jet: 'M32 5C33.8 5 34.8 9 34.8 14L34.8 27L55 43L55 46L34.8 39L34.8 51L42 56L42 59L32 56.5L22 59L22 56L29.2 51L29.2 39L9 46L9 43L29.2 27L29.2 14C29.2 9 30.2 5 32 5Z',
+  helicopter: 'M32 10L36 22L36 34L34 40L34 55L39 58L39 61L32 59L25 61L25 58L30 55L30 40L28 34L28 22Z M11 26L53 26L53 30L11 30Z M30 7L34 7L34 49L30 49Z',
+  private: 'M32 8C34 8 35 11 35 15L35 26L56 28L56 33L35 33L35 49L42 54L42 57L32 55L22 57L22 54L29 49L29 33L8 33L8 28L29 26L29 15C29 11 30 8 32 8Z',
+  unknown: 'M32 5C34 5 35 9 35 14L35 25L56 40L56 44L35 38L35 50L41 55L41 59L32 56.5L23 59L23 55L29 50L29 38L8 44L8 40L29 25L29 14C29 9 30 5 32 5Z',
 }
 
 function aircraftIcon(category: AircraftCategory): ImageData {
@@ -250,6 +267,9 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   let extra: Tracked | undefined // the selected aircraft after it dropped out of the latest snapshot
   let selected: string | undefined
   let enabled = true
+  let airportsAll = false
+  let weatherOn = false
+  let satsOn = false
   let busy = false
   let stopped = false
   let pollMs = 30_000
@@ -321,7 +341,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     [
       '*',
       base,
-      ['match', ['get', 'category'], 'cargo', 1.12, 'military', 0.92, 'private', 0.76, 'unknown', 0.88, 1],
+      ['match', ['get', 'category'], 'cargo', 1.14, 'military', 0.94, 'jet', 0.9, 'helicopter', 0.84, 'private', 0.78, 'unknown', 0.86, 1],
     ] as unknown as ExpressionSpecification
   map.addLayer({
     id: ID,
@@ -350,14 +370,18 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
           'match',
           ['get', 'category'],
           'commercial',
-          '#22d3ee',
+          '#38bdf8',
           'cargo',
-          '#ffab1a',
+          '#f59e0b',
           'military',
-          '#ff4560',
+          '#fb7185',
+          'jet',
+          '#c084fc',
+          'helicopter',
+          '#34d399',
           'private',
-          '#b6f23a',
-          '#9aa8b6',
+          '#a3e635',
+          '#94a3b8',
         ],
       ],
       'icon-opacity': dim === '3d' ? 0 : ['case', ['get', 'stale'], 0.48, 1],
@@ -398,12 +422,16 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   const fleet = createFleetView(map, () => fleetList)
   const follow = createFollow2d(map, () => immersiveFrame())
   const dimBar = document.createElement('div')
-  dimBar.style.cssText = 'position:absolute;top:16px;left:50%;transform:translateX(-50%);z-index:7;display:flex;gap:4px;padding:4px;border-radius:99px;background:rgba(7,11,17,.9);border:1px solid #232d38'
+  dimBar.style.cssText =
+    'position:absolute;top:max(16px, env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:7;display:flex;gap:2px;padding:3px;border-radius:99px;' +
+    'background:rgba(8,12,20,.72);backdrop-filter:blur(20px) saturate(150%);-webkit-backdrop-filter:blur(20px) saturate(150%);' +
+    'border:1px solid rgba(255,255,255,.09);box-shadow:0 8px 28px rgba(0,0,0,.38)'
   const dimButtons = (['2d', '3d'] as const).map((id) => {
     const b = document.createElement('button')
     b.type = 'button'
     b.textContent = id.toUpperCase()
-    b.style.cssText = 'border:0;border-radius:99px;padding:6px 18px;color:#dbe4ee;font:600 12px system-ui,sans-serif;cursor:pointer'
+    b.style.cssText =
+      'border:0;border-radius:99px;padding:6px 18px;font:600 11px "Inter",system-ui,sans-serif;letter-spacing:.1em;cursor:pointer;transition:background .18s ease,color .18s ease'
     b.onclick = () => setDim(id)
     dimBar.append(b)
     return b
@@ -411,7 +439,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   const paintDim = () =>
     dimButtons.forEach((b, i) => {
       const on = (i === 0 ? '2d' : '3d') === dim
-      b.style.background = on ? '#14506b' : 'transparent'
+      b.style.background = on ? 'rgba(56,189,248,.18)' : 'transparent'
+      b.style.color = on ? '#e0f2fe' : '#94a3b8'
       b.setAttribute('aria-pressed', String(on))
     })
   paintDim()
@@ -419,19 +448,22 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   // zoom and tilt buttons for touch screens, where two-finger tilting is easy to miss
   const touch = window.matchMedia('(pointer: coarse)').matches
   const pad = document.createElement('div')
-  pad.style.cssText = 'position:absolute;right:10px;top:96px;z-index:6;display:none;flex-direction:column;gap:6px'
+  pad.style.cssText = 'position:absolute;right:max(12px, env(safe-area-inset-right));top:max(76px, calc(env(safe-area-inset-top) + 64px));z-index:6;display:none;flex-direction:column;gap:6px'
   const steps: Array<[string, string, () => void]> = [
-    ['+', 'Zoom in', () => map.easeTo({ zoom: map.getZoom() + 1, duration: 300 })],
-    ['−', 'Zoom out', () => map.easeTo({ zoom: map.getZoom() - 1, duration: 300 })],
-    ['▲', 'Tilt towards the horizon', () => map.easeTo({ pitch: Math.min(map.getMaxPitch(), map.getPitch() + 20), duration: 300 })],
-    ['▼', 'Tilt towards top-down', () => map.easeTo({ pitch: Math.max(0, map.getPitch() - 20), duration: 300 })],
+    ['+', 'Zoom in', () => map.easeTo({ zoom: map.getZoom() + 1, duration: 280 })],
+    ['−', 'Zoom out', () => map.easeTo({ zoom: map.getZoom() - 1, duration: 280 })],
+    ['▲', 'Tilt towards the horizon', () => map.easeTo({ pitch: Math.min(map.getMaxPitch(), map.getPitch() + 20), duration: 280 })],
+    ['▼', 'Tilt towards top-down', () => map.easeTo({ pitch: Math.max(0, map.getPitch() - 20), duration: 280 })],
   ]
   for (const [text, name, run] of steps) {
     const b = document.createElement('button')
     b.type = 'button'
     b.textContent = text
     b.setAttribute('aria-label', name)
-    b.style.cssText = 'width:40px;height:40px;border-radius:10px;border:1px solid #232d38;background:rgba(7,11,17,.88);color:#e6edf3;font:18px system-ui,sans-serif;cursor:pointer;touch-action:manipulation'
+    b.style.cssText =
+      'width:42px;height:42px;border-radius:12px;border:1px solid rgba(255,255,255,.09);' +
+      'background:rgba(8,12,20,.72);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);' +
+      'color:#e2e8f0;font:500 17px "Inter",system-ui,sans-serif;cursor:pointer;touch-action:manipulation;box-shadow:0 6px 20px rgba(0,0,0,.3)'
     b.onclick = run
     pad.append(b)
   }
@@ -670,16 +702,23 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     const now = Date.now()
     const pos = shown(a, now)
     updatePath(a)
+    // Extrapolate altitude smoothly from the last vertical rate so climbs/descents animate continuously
+    const baseAlt = a.alt === 'ground' ? 0 : (a.alt ?? 0)
+    const elapsedS = Math.min(60, Math.max(0, (now - a.reportedAt) / 1000))
+    const liveAlt = a.alt === 'ground' ? 0 : Math.max(0, baseAlt + ((a.vr ?? 0) / 60) * elapsedS)
     return {
       hex: a.hex,
       lat: pos[1],
       lon: pos[0],
-      altFt: a.alt === 'ground' ? 0 : (a.alt ?? 0),
+      altFt: liveAlt,
       headingDeg: a.track ?? 0,
       gsKt: a.gs ?? 0,
       vrFpm: a.vr ?? 0,
       trailKey: `${a.hex}:${trailKey}`,
       trail: trailPts,
+      icaoType: info?.aircraft?.icaoType,
+      airlineIcao: info?.route?.airline?.icao,
+      callsign: a.callsign,
     }
   }
 
@@ -768,12 +807,12 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       }
     }
 
-    // This exact aircraft first (Commons, found by registration), then adsbdb's photo, last a similar aircraft
+    // This exact aircraft first (Planespotters / Commons), then adsbdb's photo, last a similar aircraft
     const photos: DetailData['photos'] = []
-    const credit = (c: { credit: string }) => `${c.credit}, Wikimedia Commons`
+    const credit = (c: { credit: string }) => c.credit
     for (const c of commonsPhotos) if (c.kind === 'exact') photos.push({ url: c.url, credit: credit(c) })
     for (const url of [ac?.photo, ac?.photoThumb]) if (url && !photos.some((p) => p.url === url)) photos.push({ url, credit: 'airport-data.com' })
-    for (const c of commonsPhotos) if (c.kind === 'similar') photos.push({ url: c.url, label: 'Similar aircraft, same airline', credit: credit(c) })
+    for (const c of commonsPhotos) if (c.kind === 'similar') photos.push({ url: c.url, label: 'Similar aircraft', credit: credit(c) })
     const sources = [provider, 'adsbdb']
     const operator = rawRoute?.airline?.name ?? ac?.owner
     return {
@@ -790,14 +829,34 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   const hud = createFlightHud(map.getContainer(), {
     onToggle: (on) => setEnabled(on),
+    onToggleAirports: (on) => {
+      airportsAll = on
+      airports.setShowAll(on)
+      refreshUi()
+    },
+    onToggleWeather: (on) => {
+      weatherOn = on
+      weather.setEnabled(on)
+      refreshUi()
+    },
+    onToggleSatellites: (on) => {
+      satsOn = on
+      satellites.setEnabled(on)
+      refreshUi()
+    },
     onSearch: (q) => search(q),
     onClose: () => select(undefined),
   })
+  const weather = createWeatherSystem(map)
+  const satellites = createSatelliteSystem(map)
 
   function refreshUi() {
     const u = uiState()
     hud.setState({
       enabled,
+      airportsAll,
+      weatherOn,
+      satsOn,
       dot: u.dot,
       text: u.text,
       note: u.note,
@@ -920,10 +979,11 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
         },
       })
     }
-    shownCount = features.length
+    shownCount = dim === '3d' ? models.length : features.length
     fleetList = models
     map.triggerRepaint()
-    src.setData({ type: 'FeatureCollection', features })
+    // Skip expensive GeoJSON worker updates while 3D models replace the 2D symbol layer
+    if (dim !== '3d') src.setData({ type: 'FeatureCollection', features })
 
     const sel = find(selected)
     if (sel) updatePath(sel)
@@ -978,22 +1038,29 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     return body
   }
 
-  /** A photo of the aircraft's type from Wikipedia, used when there is no photo of this airframe. */
-  /** Photos from Wikimedia Commons: this exact aircraft (by registration), else one like it. */
-  function requestPhotos() {
+  /** Photos from Planespotters.net (by hex / registration) and Wikimedia Commons. */
+  function requestPhotos(force = false) {
     const hex = selected
     const ac = info?.aircraft
     const signal = detailAbort?.signal
-    if (!hex || !ac || !signal || photosRequested) return
-    const reg = ac.registration ?? ''
-    const type = ac.type ?? ac.icaoType ?? ''
-    const airline = info?.route?.airline?.name ?? ac.owner ?? ''
-    if (!reg && !(type && airline)) return
+    if (!hex || !signal) return
+    if (photosRequested && !force) return
+    const reg = ac?.registration ?? ''
+    const type = ac?.type ?? ac?.icaoType ?? ''
+    const airline = info?.route?.airline?.name ?? ac?.owner ?? ''
     photosRequested = true
-    api<PhotosBody>(`/photos?reg=${encodeURIComponent(reg)}&type=${encodeURIComponent(type)}&airline=${encodeURIComponent(airline)}`, signal)
+    api<PhotosBody>(
+      `/photos?hex=${encodeURIComponent(hex)}&reg=${encodeURIComponent(reg)}&type=${encodeURIComponent(type)}&airline=${encodeURIComponent(airline)}`,
+      signal,
+    )
       .then((p) => {
         if (selected !== hex || !Array.isArray(p.photos)) return
-        commonsPhotos = p.photos
+        // Merge new results without dropping already-loaded exact photos
+        const merged = [...commonsPhotos]
+        for (const item of p.photos) {
+          if (!merged.some((m) => m.url === item.url)) merged.push(item)
+        }
+        commonsPhotos = merged
         refreshUi()
       })
       .catch(() => undefined)
@@ -1006,6 +1073,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     const { signal } = controller
     const callsign = find(hex)?.callsign
     infoState = 'loading'
+    // Kick off exact airframe photo lookup immediately using the ICAO hex
+    requestPhotos()
 
     api<RouteBody>(`/route/${hex}${callsign ? `?callsign=${encodeURIComponent(callsign)}` : ''}`, signal)
       .then((body) => {
@@ -1014,7 +1083,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
         infoState = 'done'
         const cur = find(hex)
         if (cur) updatePath(cur)
-        requestPhotos()
+        if (!commonsPhotos.some((p) => p.kind === 'exact')) requestPhotos(true)
       })
       .catch((e: unknown) => {
         if (isAbort(e) || selected !== hex) return
@@ -1139,7 +1208,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
         lat: r[2],
         lon: r[3],
         alt: r[5] === 1 ? 'ground' : r[4],
-        category: classifyAircraft(r[1]),
+        category: classifyAircraft(r[1], r[5] === 1 ? 'ground' : r[4], r[6] ?? undefined),
         reportedAt: snapshotAt - ageS * 1000,
         bx: 0,
         by: 0,
@@ -1198,7 +1267,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       if (!Array.isArray(body.rows)) throw new RequestError('Invalid flight data')
       applyWorld(body as WorldBody & { rows: WorldRow[] })
       regionCenter = body.center
-      if (body.provider === 'adsb.lol' || body.provider === 'adsb.fi') provider = body.provider
+      if (typeof body.provider === 'string' && body.provider.trim()) provider = body.provider.trim()
       if (body.error) {
         lastError = body.error.message
         backoff(body.error.retryAfter)
@@ -1380,6 +1449,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     pad.remove()
     airportPanel.destroy()
     detail.destroy()
+    weather.destroy()
+    satellites.destroy()
     hud.destroy()
     // The map may already have been destroyed by React cleanup
     if (map.style) {

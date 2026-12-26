@@ -3,6 +3,7 @@ import * as THREE from 'three'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { type CustomLayerInterface, type Map as MapLibreMap } from 'maplibre-gl'
 import { colour, createAirliner, createAltitudeLegend, modelMatrix } from './flightSky'
+import { loadFleetGeometries } from './flightModel'
 
 export interface FleetPlane {
   hex: string
@@ -60,6 +61,24 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
   const material = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide })
   const simple = new THREE.InstancedMesh(simpleModel(), material, MAX)
   const detail = new THREE.InstancedMesh(detailedModel(), material, DETAIL_MAX)
+  let destroyed = false
+  let usingCustomGeo = false
+  void loadFleetGeometries()
+    .then((geos) => {
+      if (destroyed) return
+      const oldSimple = simple.geometry
+      const oldDetail = detail.geometry
+      simple.geometry = geos.simple
+      detail.geometry = geos.detail
+      oldSimple.dispose()
+      oldDetail.dispose()
+      usingCustomGeo = true
+      builtView = '' // force matrix refresh so the newly loaded model renders right away
+      map.triggerRepaint()
+    })
+    .catch((err: unknown) => {
+      console.warn('Failed to load /models/a320.glb for fleet view, keeping fallback model:', err)
+    })
   const earth = new THREE.Mesh(new THREE.SphereGeometry(0.999, 64, 48), new THREE.MeshBasicMaterial({ colorWrite: false }))
   earth.renderOrder = -1
   // a line down to the ground under each aircraft, coloured by altitude
@@ -77,6 +96,16 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
   map.getContainer().append(legend)
   scene.traverse((o) => (o.frustumCulled = false))
   const origin = new THREE.Vector3()
+  const scratchM = new THREE.Matrix4()
+  const scratchTurn = new THREE.Matrix4()
+  const scratchScale = new THREE.Vector3()
+  const scratchA = new THREE.Vector3()
+  const scratchB = new THREE.Vector3()
+  const scratchEye = new THREE.Vector3()
+  const scratchHit = new THREE.Vector3()
+  const scratchCamOff = new THREE.Matrix4()
+  const scratchTint = new THREE.Color()
+  const whiteTint = new THREE.Color(0xffffff)
   let renderer: THREE.WebGLRenderer | undefined
   let builtFor: FleetPlane[] | undefined
   let builtView = ''
@@ -89,13 +118,11 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
     simple.count = detail.count = 0
     mesh.count = Math.min(list.length, MAX)
     placed = []
-    const m = new THREE.Matrix4()
     // real heights are invisible from far out, so stretch them until 40,000 ft is about 120 px
     const mpp = (40075016 * Math.cos((c.lat * Math.PI) / 180)) / (512 * 2 ** zoom)
-    const lift = map.dragPan.isEnabled() ? Math.max(1, Math.min(40, (120 * mpp) / 12192)) : 1 // true height beside a locked flight
+    const dragOn = map.dragPan.isEnabled()
+    const lift = dragOn ? Math.max(1, Math.min(40, (120 * mpp) / 12192)) : 1 // true height beside a locked flight
     note.textContent = lift > 1.05 ? `Height ×${Math.round(lift)}` : 'True height'
-    const tint = new THREE.Color()
-    const turn = new THREE.Matrix4()
     for (let i = 0; i < mesh.count; i++) {
       const p = list[i]
       const here = modelMatrix(p.lon, p.lat, Math.max(0, p.altFt) * 0.3048 * lift, globe)
@@ -103,22 +130,23 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
       const stretch = globe ? Math.cos((c.lat * Math.PI) / 180) : Math.cos((p.lat * Math.PI) / 180)
       const metresPerPx = (40075016 * stretch) / (512 * 2 ** zoom)
       // beside a locked flight, neighbours are drawn a bit larger so they can be picked out
-      const px = map.dragPan.isEnabled() ? sizePx(zoom, metresPerPx) : Math.max(28, 40 / metresPerPx)
+      const px = dragOn ? sizePx(zoom, metresPerPx) : Math.max(28, 40 / metresPerPx)
       const size = (px * metresPerPx) / 9
-      m.makeTranslation(-origin.x, -origin.y, -origin.z)
+      scratchM
+        .makeTranslation(-origin.x, -origin.y, -origin.z)
         .multiply(here)
-        .multiply(turn.makeRotationY((-p.headingDeg * Math.PI) / 180))
-        .scale(new THREE.Vector3(size, size, size))
-      mesh.setMatrixAt(i, m)
+        .multiply(scratchTurn.makeRotationY((-p.headingDeg * Math.PI) / 180))
+        .scale(scratchScale.set(size, size, size))
+      mesh.setMatrixAt(i, scratchM)
       const shade = colour(p.altFt)
-      mesh.setColorAt(i, tint.set(0xffffff).lerp(shade, 0.65))
-      const a = new THREE.Vector3().setFromMatrixPosition(here).sub(origin)
-      const b = new THREE.Vector3().setFromMatrixPosition(modelMatrix(p.lon, p.lat, 0, globe)).sub(origin)
-      linePos.setXYZ(i * 2, a.x, a.y, a.z)
-      linePos.setXYZ(i * 2 + 1, b.x, b.y, b.z)
+      mesh.setColorAt(i, scratchTint.copy(whiteTint).lerp(shade, 0.52))
+      scratchA.setFromMatrixPosition(here).sub(origin)
+      scratchB.setFromMatrixPosition(modelMatrix(p.lon, p.lat, 0, globe)).sub(origin)
+      linePos.setXYZ(i * 2, scratchA.x, scratchA.y, scratchA.z)
+      linePos.setXYZ(i * 2 + 1, scratchB.x, scratchB.y, scratchB.z)
       lineCol.setXYZ(i * 2, shade.r, shade.g, shade.b)
       lineCol.setXYZ(i * 2 + 1, shade.r, shade.g, shade.b)
-      placed.push({ hex: p.hex, at: new THREE.Vector3().setFromMatrixPosition(here).sub(origin), size: px })
+      placed.push({ hex: p.hex, at: scratchA.clone(), size: px })
     }
     mesh.instanceMatrix.needsUpdate = true
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
@@ -151,7 +179,7 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
       earth.position.copy(origin).negate()
       camera.projectionMatrix
         .fromArray(args.defaultProjectionData.mainMatrix as unknown as number[])
-        .multiply(new THREE.Matrix4().makeTranslation(origin.x, origin.y, origin.z))
+        .multiply(scratchCamOff.makeTranslation(origin.x, origin.y, origin.z))
       renderer.resetState()
       renderer.setViewport(0, 0, map.getCanvas().width, map.getCanvas().height)
       renderer.clearDepth()
@@ -165,21 +193,26 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
     hit(point: { x: number; y: number }): string | undefined {
       const { clientWidth: w, clientHeight: h } = map.getCanvas()
       const c = map.getCenter()
-      const eye = new THREE.Vector3().setFromMatrixPosition(modelMatrix(c.lng, c.lat, 0, true))
+      scratchEye.setFromMatrixPosition(modelMatrix(c.lng, c.lat, 0, true))
       const globe = builtView.endsWith('true')
       let best: string | undefined
       let nearest = Infinity
       for (const { hex, at, size } of placed) {
-        if (globe && at.clone().add(origin).dot(eye) < 0.2) continue // far side
-        const v = at.clone().applyMatrix4(camera.projectionMatrix)
-        const d = Math.hypot(((v.x + 1) / 2) * w - point.x, ((1 - v.y) / 2) * h - point.y)
+        if (globe && scratchHit.copy(at).add(origin).dot(scratchEye) < 0.2) continue // far side
+        scratchHit.copy(at).applyMatrix4(camera.projectionMatrix)
+        const d = Math.hypot(((scratchHit.x + 1) / 2) * w - point.x, ((1 - scratchHit.y) / 2) * h - point.y)
         if (d < Math.max(18, size / 2) && d < nearest) [best, nearest] = [hex, d]
       }
       return best
     },
     destroy() {
+      destroyed = true
       if (map.style && map.getLayer(LAYER)) map.removeLayer(LAYER)
-      for (const mesh of [simple, detail, earth]) mesh.geometry.dispose()
+      if (!usingCustomGeo) {
+        simple.geometry.dispose()
+        detail.geometry.dispose()
+      }
+      earth.geometry.dispose()
       material.dispose()
       lineGeo.dispose()
       lineMat.dispose()

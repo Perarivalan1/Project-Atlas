@@ -58,14 +58,16 @@ const CSS_ID = 'atlas-airport-style'
 const RUNWAY_LABEL_ZOOM = 11.5
 const MAX_RUNWAY_LABELS = 80
 
-// Label look: the code in a small monospace chip, the official name next to it
+// Label look: bold monospace IATA/ICAO pill + crisp full airport name with high legibility over dark maps
 const CSS = `
-.atlas-ap{display:flex;align-items:center;gap:6px;pointer-events:none;white-space:nowrap;text-shadow:0 0 3px #04101c,0 0 3px #04101c,0 0 7px #04101c}
-.atlas-ap-code{font:600 9.5px/1 ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;letter-spacing:.09em;color:#7fe3f5;padding:3px 5px 2px;border:1px solid rgba(127,227,245,.4);border-radius:4px;background:rgba(6,16,26,.72);text-shadow:none}
-.atlas-ap-name{font:500 10.5px/1.1 Inter,system-ui,sans-serif;letter-spacing:.015em;color:#dbe7f0}
-.atlas-ap.r0 .atlas-ap-name{font-size:11.5px;font-weight:600;color:#f1f7fb}
-.atlas-ap.r2 .atlas-ap-name{font-size:9.5px;color:#aebdc9}
-.atlas-rwy{pointer-events:none;font:600 9px/1 ui-monospace,"SF Mono",Menlo,Consolas,monospace;letter-spacing:.06em;color:#0b1520;background:rgba(223,234,242,.92);padding:2px 4px;border-radius:3px}
+.atlas-ap{display:flex;align-items:center;gap:6px;pointer-events:none;white-space:nowrap;filter:drop-shadow(0 2px 6px rgba(0,0,0,.85))}
+.atlas-ap-code{font:700 10px/1 "JetBrains Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;letter-spacing:.1em;color:#e0f2fe;padding:3.5px 6px 3px;border:1px solid rgba(56,189,248,.65);border-radius:5px;background:rgba(6,14,24,.88);box-shadow:0 0 10px rgba(56,189,248,.22)}
+.atlas-ap-name{font:600 11.5px/1.15 "Inter",system-ui,sans-serif;letter-spacing:.01em;color:#f1f5f9;text-shadow:0 1px 4px rgba(0,0,0,.95),0 0 10px rgba(0,0,0,.7)}
+.atlas-ap.r0 .atlas-ap-code{font-size:10.5px;color:#fff;border-color:rgba(56,189,248,.85);background:rgba(7,22,38,.92)}
+.atlas-ap.r0 .atlas-ap-name{font-size:12.5px;font-weight:700;color:#ffffff}
+.atlas-ap.r2 .atlas-ap-code{font-size:9px;color:#bae6fd;border-color:rgba(56,189,248,.4);background:rgba(6,14,24,.8)}
+.atlas-ap.r2 .atlas-ap-name{font-size:10px;font-weight:500;color:#cbd5e1}
+.atlas-rwy{pointer-events:none;font:700 9.5px/1 "JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;letter-spacing:.08em;color:#05101b;background:rgba(226,232,240,.95);padding:2.5px 5px;border-radius:4px;box-shadow:0 2px 8px rgba(0,0,0,.5)}
 `
 
 const ICON_URLS = [
@@ -73,16 +75,24 @@ const ICON_URLS = [
   '/airport-icon.svg',
 ]
 
-const LAYERS = [
-  { id: 'atlas-airports-0', rank: 0, minzoom: 2.6 },
-  { id: 'atlas-airports-1', rank: 1, minzoom: 5 },
-  { id: 'atlas-airports-2', rank: 2, minzoom: 7 },
+// Default OFF (neat world view): airports appear only when closely zoomed in.
+// Toggle ON: all airports display across the globe.
+const LAYERS_CLOSE = [
+  { id: 'atlas-airports-0', rank: 0, minzoom: 6.5 },
+  { id: 'atlas-airports-1', rank: 1, minzoom: 8.5 },
+  { id: 'atlas-airports-2', rank: 2, minzoom: 10.5 },
 ]
+const LAYERS_ALL = [
+  { id: 'atlas-airports-0', rank: 0, minzoom: 1.5 },
+  { id: 'atlas-airports-1', rank: 1, minzoom: 4.5 },
+  { id: 'atlas-airports-2', rank: 2, minzoom: 6.5 },
+]
+const LAYERS = LAYERS_CLOSE
 
-// Airport names appear progressively as the map zooms in.
-const LABEL_MIN_ZOOM = [7, 8, 9.5]
+// Airport names only appear when zoomed in closely on an airport.
+const LABEL_MIN_ZOOM = [8.5, 9.8, 11.2]
 
-const MAX_LABELS = 70
+const MAX_LABELS = 40
 
 let filePromise: Promise<AirportFile | null> | undefined
 let iconPromise: Promise<ImageData | null> | undefined
@@ -254,6 +264,8 @@ export interface AirportLayer {
   runwaysOf(icao: string): Runway[]
   /** How many aircraft are near each airport right now; draws a ring around busy ones. */
   setBusy(counts: Map<string, number>): void
+  /** Show all airports globally (true) or only when closely zoomed in (false). */
+  setShowAll(on: boolean): void
 
   destroy(): void
 }
@@ -305,6 +317,7 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
   let stopped = false
   let timer: number | undefined
   let styleGeneration = 0
+  let showAll = false
 
   const labels = new Map<string, Marker>()
   const rwyLabels = new Map<string, Marker>()
@@ -522,18 +535,19 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
         id: BUSY_LAYER,
         type: 'circle',
         source: SOURCE,
-        minzoom: 3.2,
+        minzoom: showAll ? 2.5 : 6.0,
         paint: {
-          'circle-radius': ['interpolate', ['linear'], ['coalesce', ['feature-state', 'busy'], 0], 0, 0, 1, 8, 4, 13, 12, 19, 30, 26],
-          'circle-color': 'rgba(34,211,238,0.12)',
-          'circle-stroke-color': '#22d3ee',
-          'circle-stroke-width': 1,
-          'circle-stroke-opacity': 0.7,
+          'circle-radius': ['interpolate', ['linear'], ['coalesce', ['feature-state', 'busy'], 0], 0, 0, 1, 10, 4, 15, 12, 22, 30, 30],
+          'circle-color': 'rgba(56,189,248,0.16)',
+          'circle-stroke-color': '#38bdf8',
+          'circle-stroke-width': 1.4,
+          'circle-stroke-opacity': 0.85,
           'circle-pitch-alignment': 'viewport',
         },
       })
     }
-    for (const layer of LAYERS) {
+    const activeLayers = showAll ? LAYERS_ALL : LAYERS_CLOSE
+    for (const layer of activeLayers) {
       if (map.getLayer(layer.id)) continue
 
       map.addLayer({
@@ -556,11 +570,11 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
             'interpolate',
             ['linear'],
             ['zoom'],
-            2, 0.45,
-            5, 0.65,
-            8, 0.85,
-            11, 1.0,
-            14, 1.2,
+            2, 0.42,
+            5, 0.58,
+            8, 0.82,
+            11, 1.05,
+            14, 1.25,
           ],
 
           'icon-allow-overlap': true,
@@ -571,8 +585,8 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
         },
 
         paint: {
-          'icon-opacity': 0.9,
-          'icon-color': '#a9bccb', // tints the built-in icon; your own icon keeps its colours
+          'icon-opacity': 1,
+          'icon-color': '#7dd3fc', // tints the built-in icon; custom PNG keeps its own colours
         },
       })
     }
@@ -1033,6 +1047,17 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
     search,
     runwaysOf,
     setBusy: applyBusy,
+    setShowAll(on: boolean) {
+      showAll = on
+      if (styleReady()) {
+        const activeLayers = on ? LAYERS_ALL : LAYERS_CLOSE
+        for (const layer of activeLayers) {
+          if (map.getLayer(layer.id)) map.setLayerZoomRange(layer.id, layer.minzoom, 24)
+        }
+        if (map.getLayer(BUSY_LAYER)) map.setLayerZoomRange(BUSY_LAYER, on ? 2.5 : 6.0, 24)
+      }
+      refreshLabels()
+    },
     destroy,
   }
 }

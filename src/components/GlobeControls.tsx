@@ -24,8 +24,10 @@ function Btn({
       aria-label={label}
       title={label}
       onClick={onClick}
-      className={`grid h-8 w-8 place-items-center transition-colors ${
-        active ? 'text-accent' : 'text-ink-dim hover:text-ink'
+      className={`grid h-9 w-9 place-items-center rounded-full transition-colors ${
+        active
+          ? 'bg-accent/15 text-accent'
+          : 'text-ink-dim hover:bg-white/5 hover:text-ink'
       }`}
     >
       {children}
@@ -35,16 +37,16 @@ function Btn({
 
 export function GlobeControls(p: Props) {
   return (
-    <div className="absolute right-6 top-1/2 -translate-y-1/2 flex flex-col divide-y divide-line rounded border border-line bg-navy-950/70 backdrop-blur">
+    <div className="absolute bottom-[max(18px,env(safe-area-inset-bottom))] right-4 z-[6] flex flex-col gap-1 rounded-full border border-line bg-navy-950/70 p-1 shadow-[0_8px_28px_rgba(0,0,0,0.4)] backdrop-blur-xl sm:bottom-auto sm:right-5 sm:top-1/2 sm:-translate-y-1/2">
       <Btn label="Reset view" onClick={p.onHome}>
-        <Home size={15} strokeWidth={1.5} />
+        <Home size={14} strokeWidth={1.7} />
       </Btn>
       <Btn
         label={p.rotating ? 'Stop auto-rotate' : 'Start auto-rotate'}
         onClick={p.onToggleRotate}
         active={p.rotating}
       >
-        <Orbit size={15} strokeWidth={1.5} />
+        <Orbit size={14} strokeWidth={1.7} />
       </Btn>
     </div>
   )

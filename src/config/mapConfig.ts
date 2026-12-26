@@ -15,15 +15,22 @@ export const LAYER_IDS = {
   imagery: 'imagery',
 } as const
 
-// Native MapLibre globe atmosphere.
+// Rich orbital Rayleigh-scattering atmosphere & horizon haze.
 const GLOBE_SKY: SkySpecification = {
+  'sky-color': '#091a38',
+  'sky-horizon-blend': 0.5,
+  'horizon-color': '#4da6ff',
+  'horizon-fog-blend': 0.72,
+  'fog-color': '#071226',
+  'fog-ground-blend': 0.42,
   'atmosphere-blend': [
     'interpolate',
     ['linear'],
     ['zoom'],
     0, 1,
     5, 1,
-    7, 0,
+    8, 0.3,
+    10, 0,
   ],
 }
 
@@ -66,8 +73,22 @@ export const GLOBE_STYLE: StyleSpecification = {
       type: 'raster',
       source: 'imagery',
       paint: {
-        'raster-fade-duration': 150,
-        'raster-saturation': -0.05,
+        'raster-fade-duration': 180,
+        'raster-saturation': 0.08,
+        'raster-contrast': 0.08,
+        'raster-brightness-min': 0.02,
+      },
+    },
+    {
+      id: 'terrain-hillshade',
+      type: 'hillshade',
+      source: 'terrain',
+      paint: {
+        'hillshade-exaggeration': 0.32,
+        'hillshade-shadow-color': 'rgba(2, 6, 16, 0.68)',
+        'hillshade-highlight-color': 'rgba(255, 248, 232, 0.24)',
+        'hillshade-accent-color': 'rgba(56, 110, 180, 0.14)',
+        'hillshade-illumination-direction': 315,
       },
     },
   ],

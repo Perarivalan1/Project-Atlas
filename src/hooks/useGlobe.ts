@@ -14,7 +14,7 @@ export interface GlobeView {
 }
 
 const ROTATE_DEG_PER_SEC = 4
-const TERRAIN_EXAGGERATION = 1.5
+const TERRAIN_EXAGGERATION = 1.8
 
 /** Owns the MapLibre globe instance, terrain, auto-rotation and view state. */
 export function useGlobe() {
@@ -31,6 +31,7 @@ export function useGlobe() {
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const [error, setError] = useState('')
   const [rotating, setRotatingState] = useState(true)
+  const [worldMode, setWorldModeState] = useState<'globe' | 'map'>('globe')
 
   const [view, setView] = useState<GlobeView>({
     lng: GLOBE_DEFAULTS.center[0],
@@ -44,6 +45,20 @@ export function useGlobe() {
     setRotatingState(on)
   }, [])
 
+  const setWorldMode = useCallback((mode: 'globe' | 'map') => {
+    setWorldModeState(mode)
+    const map = mapRef.current
+    if (!map) return
+    if (mode === 'map') {
+      rotatingRef.current = false
+      setRotatingState(false)
+      map.setProjection({ type: 'mercator' })
+      map.easeTo({ pitch: 0, bearing: 0, duration: 500 })
+    } else {
+      map.setProjection({ type: 'globe' })
+    }
+  }, [])
+
   useEffect(() => {
     if (!containerRef.current) return
 
@@ -55,7 +70,7 @@ export function useGlobe() {
 
     const map = new maplibregl.Map({
       container: containerRef.current,
-      pixelRatio: Math.min(window.devicePixelRatio, 1.25), // fewer pixels to draw on sharp screens
+      pixelRatio: Math.min(window.devicePixelRatio || 1, 1.75), // crisp globe rendering without overtaxing 3x phones
       style: GLOBE_STYLE,
       center: GLOBE_DEFAULTS.center,
       zoom: GLOBE_DEFAULTS.zoom,
@@ -193,6 +208,8 @@ export function useGlobe() {
     view,
     rotating,
     setRotating,
+    worldMode,
+    setWorldMode,
     home,
   }
 }

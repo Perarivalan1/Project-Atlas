@@ -2,18 +2,18 @@
 @import "maplibre-gl/dist/maplibre-gl.css";
 
 @theme {
-  --color-void: #070b14;
-  --color-navy-950: #0a101c;
-  --color-navy-900: #0d1524;
-  --color-navy-800: #121c2f;
-  --color-line: #1c2740;
-  --color-ink: #c9d4e8;
-  --color-ink-dim: #7283a1;
-  --color-accent: #22d3ee;
+  --color-void: #05080f;
+  --color-navy-950: #080c14;
+  --color-navy-900: #0c121e;
+  --color-navy-800: #131c2e;
+  --color-line: rgba(255, 255, 255, 0.08);
+  --color-ink: #e2e8f0;
+  --color-ink-dim: #7a8aa3;
+  --color-accent: #38bdf8;
   --color-accent-blue: #3b82f6;
 
-  --font-sans: "Inter", ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
-  --font-mono: ui-monospace, "JetBrains Mono", Consolas, monospace;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
 
 html,
@@ -27,4 +27,20 @@ body,
   font-family: var(--font-sans);
   font-size: 13px;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.maplibregl-ctrl-attrib {
+  font-size: 9px !important;
+  opacity: 0.45 !important;
+  background: transparent !important;
+}
+.maplibregl-ctrl-attrib a {
+  color: #94a3b8 !important;
+}
+@media (max-width: 640px) {
+  .maplibregl-ctrl-attrib {
+    display: none !important;
+  }
 }
