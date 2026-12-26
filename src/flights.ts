@@ -416,6 +416,35 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     })
   paintDim()
   map.getContainer().append(dimBar)
+  // zoom and tilt buttons for touch screens, where two-finger tilting is easy to miss
+  const touch = window.matchMedia('(pointer: coarse)').matches
+  const pad = document.createElement('div')
+  pad.style.cssText = 'position:absolute;right:10px;top:96px;z-index:6;display:none;flex-direction:column;gap:6px'
+  const steps: Array<[string, string, () => void]> = [
+    ['+', 'Zoom in', () => map.easeTo({ zoom: map.getZoom() + 1, duration: 300 })],
+    ['−', 'Zoom out', () => map.easeTo({ zoom: map.getZoom() - 1, duration: 300 })],
+    ['▲', 'Tilt towards the horizon', () => map.easeTo({ pitch: Math.min(map.getMaxPitch(), map.getPitch() + 20), duration: 300 })],
+    ['▼', 'Tilt towards top-down', () => map.easeTo({ pitch: Math.max(0, map.getPitch() - 20), duration: 300 })],
+  ]
+  for (const [text, name, run] of steps) {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.textContent = text
+    b.setAttribute('aria-label', name)
+    b.style.cssText = 'width:40px;height:40px;border-radius:10px;border:1px solid #232d38;background:rgba(7,11,17,.88);color:#e6edf3;font:18px system-ui,sans-serif;cursor:pointer;touch-action:manipulation'
+    b.onclick = run
+    pad.append(b)
+  }
+  map.getContainer().append(pad)
+  /** Shown while browsing; a locked flight has its own controls. */
+  const showPad = () => {
+    pad.style.display = touch && !selected ? 'flex' : 'none'
+    if (selected) return
+    map.touchZoomRotate.enable()
+    map.touchZoomRotate.enableRotation()
+    map.touchPitch.enable()
+    map.dragPan.enable()
+  }
   function setDim(next: '2d' | '3d') {
     if (next === dim) return
     dim = next
@@ -1070,6 +1099,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     // other flights stay visible around the selected one, just fainter
     // in 3D the models replace the icons
     map.setPaintProperty(ID, 'icon-opacity', dim === '3d' ? 0 : hex ? ['case', ['get', 'stale'], 0.3, 0.5] : ['case', ['get', 'stale'], 0.48, 1])
+    showPad()
     refreshUi()
     draw()
   }
@@ -1326,6 +1356,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     if (!stopped && canFetch()) void fetchWorld()
     refreshUi()
   })
+  showPad()
   refreshUi()
   loop()
 
@@ -1346,6 +1377,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     fleet.destroy()
     follow.destroy()
     dimBar.remove()
+    pad.remove()
     airportPanel.destroy()
     detail.destroy()
     hud.destroy()
