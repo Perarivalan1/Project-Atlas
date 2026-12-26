@@ -14,7 +14,7 @@ const API = '/api/flights'
 const ID = 'flights'
 const RING_ID = 'flights-selected'
 // Below this zoom the map shows a big part of the world, so 7 overlapping areas are loaded; above it just 1
-const WIDE_BELOW_ZOOM = 7
+const WIDE_BELOW_ZOOM = 5
 const PATH_SOURCE = 'atlas-flight-path'
 const FLOWN_LAYER = 'atlas-flight-flown'
 const HEAD_LAYER = 'atlas-flight-head'
