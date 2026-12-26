@@ -2,7 +2,7 @@
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { type CustomLayerInterface, type Map as MapLibreMap } from 'maplibre-gl'
-import { colour, createAirliner, modelMatrix } from './flightSky'
+import { colour, createAirliner, createAltitudeLegend, modelMatrix } from './flightSky'
 
 export interface FleetPlane {
   hex: string
@@ -69,12 +69,10 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
   const lineMat = new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.75 })
   const lines = new THREE.LineSegments(lineGeo, lineMat)
   scene.add(earth, simple, detail, lines)
-  const legend = document.createElement('div')
-  legend.style.cssText = 'position:absolute;top:70px;left:16px;z-index:4;padding:8px 10px;border-radius:8px;background:rgba(7,11,17,.85);color:#dbe4ee;font:11px/1.7 system-ui,sans-serif;pointer-events:none;white-space:pre'
-  const bar = document.createElement('div')
-  bar.style.cssText = `width:130px;height:6px;border-radius:3px;background:linear-gradient(90deg,${[0, 10000, 20000, 30000, 40000].map((ft) => `#${colour(ft).getHexString()}`).join()})`
+  const legend = createAltitudeLegend()
   const note = document.createElement('div')
-  legend.append(bar, '0          20k       40k ft', note)
+  note.style.cssText = 'margin-top:10px;font-size:10px;color:#7c8794'
+  legend.append(note)
   legend.hidden = true
   map.getContainer().append(legend)
   scene.traverse((o) => (o.frustumCulled = false))
@@ -95,7 +93,7 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
     // real heights are invisible from far out, so stretch them until 40,000 ft is about 120 px
     const mpp = (40075016 * Math.cos((c.lat * Math.PI) / 180)) / (512 * 2 ** zoom)
     const lift = map.dragPan.isEnabled() ? Math.max(1, Math.min(40, (120 * mpp) / 12192)) : 1 // true height beside a locked flight
-    note.textContent = lift > 1.05 ? `Heights shown ×${Math.round(lift)}` : 'Heights to scale'
+    note.textContent = lift > 1.05 ? `Height ×${Math.round(lift)}` : 'True height'
     const tint = new THREE.Color()
     const turn = new THREE.Matrix4()
     for (let i = 0; i < mesh.count; i++) {

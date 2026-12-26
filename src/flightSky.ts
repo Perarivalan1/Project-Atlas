@@ -105,6 +105,25 @@ export const colour = (ft: number) => {
   const [hi, b] = STOPS[i]
   return new THREE.Color(a).lerp(new THREE.Color(b), (ft - lo) / (hi - lo))
 }
+/** A vertical altitude scale: the higher on the bar, the higher the aircraft. */
+export function createAltitudeLegend() {
+  const el = (css: string, text = '') => {
+    const e = document.createElement('div')
+    e.style.cssText = css
+    e.textContent = text
+    return e
+  }
+  // no `display` on the root, or it would override the `hidden` attribute
+  const root = el('position:absolute;top:72px;left:16px;z-index:4;padding:10px 12px;border-radius:10px;background:rgba(7,11,17,.78);color:#c9d4e8;font:11px/1 system-ui,sans-serif;font-variant-numeric:tabular-nums;pointer-events:none')
+  const scale = el('position:relative;height:112px;width:62px;margin-top:12px')
+  const colours = STOPS.map(([ft, hex]) => `${hex} ${(ft / 40000) * 100}%`).join()
+  scale.append(el(`position:absolute;left:0;top:0;bottom:0;width:4px;border-radius:2px;background:linear-gradient(to top,${colours})`))
+  for (const [ft] of STOPS)
+    scale.append(el(`position:absolute;left:12px;bottom:${(ft / 40000) * 100}%;transform:translateY(50%);white-space:nowrap`, ft ? `${(ft / 1000).toFixed(0)},000` : 'Ground'))
+  root.append(el('font-weight:600;color:#e9eef3', 'Altitude (ft)'), scale)
+  return root
+}
+
 const EARTH_M = 6371008.8
 
 /** Places a model given in metres (x east, y up, z south) on the map. Uses only public MapLibre API. */
@@ -333,11 +352,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
   const padding = () => ({ top: 0, left: 0, right: mobile() ? 0 : 356, bottom: mobile() ? map.getContainer().clientHeight * 0.45 : 0 })
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v))
 
-  const legend = document.createElement('div')
-  legend.style.cssText = 'position:absolute;top:70px;left:16px;z-index:5;padding:8px 10px;border-radius:8px;background:rgba(7,11,17,.85);color:#dbe4ee;font:11px/1.7 system-ui,sans-serif;pointer-events:none;white-space:pre'
-  const bar = document.createElement('div')
-  bar.style.cssText = `width:130px;height:6px;border-radius:3px;background:linear-gradient(90deg,${STOPS.map((x) => x[1]).join()})`
-  legend.append(bar, '0          20k       40k ft')
+  const legend = createAltitudeLegend()
 
   const views = document.createElement('div')
   views.style.cssText = 'position:absolute;bottom:16px;left:50%;transform:translateX(-50%);z-index:7;display:flex;gap:4px;padding:5px;border-radius:99px;background:rgba(7,11,17,.9);border:1px solid #232d38;color:#dbe4ee;font:600 12px system-ui,sans-serif;white-space:nowrap'
