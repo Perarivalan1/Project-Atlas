@@ -451,13 +451,19 @@ export function createFlightsHandler(cfg: FlightsConfig) {
   async function fetchLolRegion(lat: number, lon: number, circles: number): Promise<Snapshot> {
     const centres: Array<[number, number]> =
       circles <= 1 ? [[lat, lon]] : [[lat, lon], ...[0, 60, 120, 180, 240, 300].map((b) => offsetNm(lat, lon, b, 400))]
-    // Spread the requests out (a burst of 7 at once is what gets rate-limited)
-    const results = await Promise.allSettled(
-      centres.map(async ([la, lo], i) => {
-        if (i) await new Promise((r) => setTimeout(r, i * 250))
-        return lolPoint(`${cfg.adsbLolUrl}/point/${la.toFixed(3)}/${lo.toFixed(3)}/250`)
-      }),
-    )
+    // One request at a time, centre first. If the service starts refusing (rate limit), stop asking:
+    // more requests would only make it worse. Whatever arrived before that is still used.
+    const results: Array<PromiseSettledResult<unknown>> = []
+    for (let i = 0; i < centres.length; i++) {
+      if (i) await new Promise((r) => setTimeout(r, 350))
+      const [la, lo] = centres[i]
+      try {
+        results.push({ status: 'fulfilled', value: await lolPoint(`${cfg.adsbLolUrl}/point/${la.toFixed(3)}/${lo.toFixed(3)}/250`) })
+      } catch (e) {
+        results.push({ status: 'rejected', reason: e })
+        if (e instanceof FlightsError && (e.info.kind === 'rate_limited' || e.info.kind === 'network')) break
+      }
+    }
     const rows = new Map<string, WorldRow>()
     let ok = 0
     let firstError: unknown
