@@ -6,6 +6,7 @@
 import type { Feature, FeatureCollection } from 'geojson'
 import { Marker, Popup, type ExpressionSpecification, type GeoJSONSource, type Map as MapLibreMap } from 'maplibre-gl'
 import { mountAirports, type Airport } from './flightAirports'
+import { createImmersive, type ImmersiveFrame } from './flightImmersive'
 import { createAirportPanel, type AirportCardData, type BoardRow, type TrafficRow, type WeatherView } from './flightAirportPanel'
 import { createDetailPanel, type DetailData, type DetailStat } from './flightDetail'
 import { RAD, bearingDeg, clampLat, crossTrackNm, distanceNm, formatDuration, greatCircle, splitAtAntimeridian, wrapLon } from './flightGeo'
@@ -306,6 +307,15 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   let trackLineKey = ''
   let trackLineCache: Array<[number, number, number]> = []
   let trailKey = ''
+  let trailPts: Array<[number, number, number]> = [] // the drawn path [lon, lat, altitude ft], also used by the 3D view
+  // The 3D view stays on for the next aircraft too, until it is closed
+  const WANTS_3D_KEY = 'atlas-3d-view'
+  let wants3d = false
+  try {
+    wants3d = localStorage.getItem(WANTS_3D_KEY) === '1'
+  } catch {
+    // storage can be blocked: the view then simply starts closed
+  }
   // Selected airport (card with weather, nearby traffic, board, runways)
   let airportSel: Airport | undefined
   let airportAbort: AbortController | undefined
@@ -430,7 +440,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   }
 
   // ---- selected-flight details panel ----
-  const detail = createDetailPanel(map.getContainer(), () => select(undefined), () => undefined)
+  const detail = createDetailPanel(map.getContainer(), () => select(undefined), () => undefined, () => openImmersive())
+  const immersive = createImmersive(map.getContainer(), () => immersiveFrame(), () => closeImmersive())
   const airportPanel = createAirportPanel(map.getContainer(), () => selectAirport(undefined), (hex) => select(hex))
 
   // ---- airport card ----
@@ -642,6 +653,82 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       .finally(() => airportSel === ap && refreshUi())
   }
 
+  // ---- 3D view ----
+  let trafficAt = 0
+  let trafficCache: Array<[number, number, number]> = []
+  let titleAt = 0
+  let titleCache = { title: '', subtitle: '' }
+  let pathAt = 0
+
+  function openImmersive() {
+    if (!selected) return
+    wants3d = true
+    try {
+      localStorage.setItem(WANTS_3D_KEY, '1')
+    } catch {
+      // not saved
+    }
+    const a = find(selected)
+    if (a) updatePath(a, Date.now())
+    immersive.open()
+  }
+
+  function closeImmersive() {
+    wants3d = false
+    try {
+      localStorage.setItem(WANTS_3D_KEY, '0')
+    } catch {
+      // not saved
+    }
+    immersive.close()
+  }
+
+  function immersiveFrame(): ImmersiveFrame | null {
+    const a = find(selected)
+    if (!a) return null
+    const now = Date.now()
+    const pos = shown(a, now)
+    if (now - pathAt > 1000) {
+      pathAt = now
+      updatePath(a, now) // keeps the path up to date even when the map is zoomed far out
+    }
+    if (now - titleAt > 1000) {
+      titleAt = now
+      const d = detailData()
+      titleCache = { title: d?.title ?? label(a), subtitle: d?.subtitle ?? '' }
+    }
+    if (now - trafficAt > 400) {
+      trafficAt = now
+      const out: Array<[number, number, number]> = []
+      const cosLat = Math.max(0.2, Math.cos(pos[1] * RAD))
+      for (const t of aircraft.values()) {
+        if (t.hex === a.hex || out.length >= 400) continue
+        if (Math.abs(t.lat - pos[1]) > 2.2 || Math.abs(((t.lon - pos[0] + 540) % 360) - 180) * cosLat > 2.2) continue
+        out.push([t.lon, t.lat, t.alt === 'ground' ? 0 : (t.alt ?? 0)])
+      }
+      trafficCache = out
+    }
+    const rawRoute = info?.route ?? undefined
+    const route = rawRoute && !routeMismatch(a, pos, rawRoute) ? rawRoute : undefined
+    const port = (p: AirportInfo) => ({ code: p.iata ?? p.icao ?? '', lat: p.lat, lon: p.lon })
+    return {
+      hex: a.hex,
+      title: titleCache.title,
+      subtitle: titleCache.subtitle,
+      lat: pos[1],
+      lon: pos[0],
+      altFt: a.alt === 'ground' ? 0 : (a.alt ?? 0),
+      headingDeg: a.track ?? 0,
+      vrFpm: a.vr ?? 0,
+      gsKt: a.gs ?? 0,
+      silhouette: AIRCRAFT_PATHS[a.category],
+      trailKey: `${a.hex}:${trailKey}`,
+      trail: trailPts,
+      ...(route ? { origin: port(route.origin), destination: port(route.destination), remainingNm: distanceNm({ lat: pos[1], lon: pos[0] }, route.destination) } : {}),
+      traffic: trafficCache,
+    }
+  }
+
   /** Counts low aircraft (on the ground or under 8,000 ft) near each airport for the traffic rings on the map. */
   function updateBusy() {
     const counts = new Map<string, number>()
@@ -823,6 +910,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     if (key !== trailKey) {
       trailKey = key
       const all = [...body, ...extra.map((p) => [p[0], p[1], p[3]] as [number, number, number])]
+      trailPts = all
       trailSrc.setData({ type: 'FeatureCollection', features: colouredSegments(all) })
     }
     // A short piece from the last known point to where the plane is drawn right now (moves every frame)
@@ -851,6 +939,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     map.getSource<GeoJSONSource>(PATH_SOURCE)?.setData(EMPTY)
     map.getSource<GeoJSONSource>(TRAIL_SOURCE)?.setData(EMPTY)
     trailKey = ''
+    trailPts = []
   }
 
   // ---- drawing: only the visible side of the globe ----
@@ -1049,6 +1138,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     if (!hex) {
       extra = undefined
       resetDetails()
+      immersive.close() // keeps wants3d, so the next aircraft opens in 3D again
     } else {
       const picked = find(hex)
       if (picked) {
@@ -1057,6 +1147,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       }
       loadDetails(hex)
       markerFrame = requestAnimationFrame(markerLoop)
+      if (wants3d) immersive.open()
     }
     refreshUi()
     draw()
@@ -1277,6 +1368,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
 
   const onKey = (e: KeyboardEvent) => {
     if (e.key === 'Escape') {
+      if (immersive.isOpen) return closeImmersive()
       if (selected) select(undefined)
       if (airportSel) selectAirport(undefined)
     }
@@ -1319,6 +1411,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     document.removeEventListener('visibilitychange', onVisible)
     tip.remove()
     airportAbort?.abort()
+    immersive.destroy()
     airportPanel.destroy()
     detail.destroy()
     hud.destroy()

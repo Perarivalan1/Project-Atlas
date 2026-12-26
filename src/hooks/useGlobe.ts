@@ -1,3 +1,4 @@
+
 import { useCallback, useEffect, useRef, useState } from 'react'
 import * as maplibregl from 'maplibre-gl'
 import { setWorkerUrl } from 'maplibre-gl'
@@ -13,17 +14,24 @@ export interface GlobeView {
 }
 
 const ROTATE_DEG_PER_SEC = 4
+const TERRAIN_EXAGGERATION = 1.5
 
-/** Owns the MapLibre globe instance, idle auto-rotation and view state. */
+/** Owns the MapLibre globe instance, terrain, auto-rotation and view state. */
 export function useGlobe() {
   const containerRef = useRef<HTMLDivElement>(null)
   const mapRef = useRef<maplibregl.Map | null>(null)
+
   const rotatingRef = useRef(true)
-  const viewRef = useRef({ lng: GLOBE_DEFAULTS.center[0], lat: GLOBE_DEFAULTS.center[1] })
+
+  const viewRef = useRef({
+    lng: GLOBE_DEFAULTS.center[0],
+    lat: GLOBE_DEFAULTS.center[1],
+  })
 
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const [error, setError] = useState('')
   const [rotating, setRotatingState] = useState(true)
+
   const [view, setView] = useState<GlobeView>({
     lng: GLOBE_DEFAULTS.center[0],
     lat: GLOBE_DEFAULTS.center[1],
@@ -38,10 +46,11 @@ export function useGlobe() {
 
   useEffect(() => {
     if (!containerRef.current) return
+
     let disposed = false
     let raf = 0
     let last = performance.now()
-    
+
     setWorkerUrl(maplibreWorker)
 
     const map = new maplibregl.Map({
@@ -52,62 +61,106 @@ export function useGlobe() {
       minZoom: GLOBE_DEFAULTS.minZoom,
       maxZoom: GLOBE_DEFAULTS.maxZoom,
       attributionControl: { compact: true },
-      pitchWithRotate: false,
+      pitchWithRotate: true,
       dragRotate: true,
     })
+
     mapRef.current = map
 
-    // Live flights (ADSB.lol via /api/flights)
     let removeFlights: (() => void) | undefined
+
+    // Enable terrain and initialize flights after the style loads.
     map.on('load', () => {
       if (disposed) return
+
+      try {
+        map.setTerrain({
+          source: 'terrain',
+          exaggeration: TERRAIN_EXAGGERATION,
+        })
+      } catch (err) {
+        console.error('[ATLAS] Terrain initialization failed:', err)
+      }
+
       removeFlights = addLiveFlights(map)
     })
 
     map.on('style.load', () => {
       if (disposed) return
+
       setStatus('ready')
       setError('')
     })
+
     map.on('error', (e) => {
       if (disposed) return
-      console.error('[ATLAS] map error:', e.error)
-      // Tile failures (sourceId set) are non-fatal; only style/worker errors block the globe.
+
+      console.error('[ATLAS] Map error:', e.error)
+
+      // Individual tile failures should not mark the entire globe as broken.
       if (!(e as { sourceId?: string }).sourceId && !map.isStyleLoaded()) {
         setStatus('error')
-        setError(e.error?.message ?? 'unknown error')
+        setError(e.error?.message ?? 'Unknown map error')
       }
     })
+
     map.on('move', () => {
       if (disposed) return
-      const c = map.getCenter()
-      viewRef.current.lng = c.lng
-      viewRef.current.lat = c.lat
-      setView({ lng: c.lng, lat: c.lat, zoom: map.getZoom(), bearing: map.getBearing() })
+
+      const center = map.getCenter()
+
+      viewRef.current.lng = center.lng
+      viewRef.current.lat = center.lat
+
+      setView({
+        lng: center.lng,
+        lat: center.lat,
+        zoom: map.getZoom(),
+        bearing: map.getBearing(),
+      })
     })
 
-    // Any direct interaction stops the idle spin.
+    // Any direct user interaction stops automatic rotation.
     const stop = () => setRotating(false)
+
     map.on('mousedown', stop)
     map.on('touchstart', stop)
     map.on('wheel', stop)
 
+    // Idle globe rotation.
     const tick = (now: number) => {
+      if (disposed) return
+
       const dt = (now - last) / 1000
       last = now
-      // Spin only while the whole globe is in view, and never during a user gesture.
-      if (rotatingRef.current && map.getZoom() < 4 && !map.isMoving()) {
-        const c = map.getCenter()
-        map.jumpTo({ center: [c.lng + ROTATE_DEG_PER_SEC * dt, c.lat] })
+
+      if (
+        rotatingRef.current &&
+        map.getZoom() < 4 &&
+        !map.isMoving()
+      ) {
+        const center = map.getCenter()
+
+        map.jumpTo({
+          center: [
+            center.lng + ROTATE_DEG_PER_SEC * dt,
+            center.lat,
+          ],
+        })
       }
+
       raf = requestAnimationFrame(tick)
     }
+
     raf = requestAnimationFrame(tick)
 
     return () => {
       disposed = true
+
       cancelAnimationFrame(raf)
+
       removeFlights?.()
+
       map.remove()
       mapRef.current = null
     }

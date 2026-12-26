@@ -12,9 +12,12 @@
 // de-duplicates simultaneous requests, remembers positions to build tracks, and backs off on errors.
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin } from 'vite'
+import { Redis } from '@upstash/redis'
 
 export interface FlightsConfig {
   adsbLolUrl: string
+  redisUrl?: string
+  redisToken?: string
   adsbLolApiKey?: string
   adsbdbUrl: string
   commonsUrl: string
@@ -129,6 +132,7 @@ export function readConfig(env: Record<string, string | undefined>, _cwd: string
   const url = (v: string | undefined, fallback: string) => (v?.trim() || fallback).replace(/\/+$/, '')
   return {
     adsbLolUrl: url(env.ADSBLOL_URL, 'https://api.adsb.lol/v2'),
+    redisUrl: env.UPSTASH_REDIS_REST_URL?.trim().replace(/\/+$/, '') || undefined,
     adsbLolApiKey: env.ADSBLOL_API_KEY?.trim() || undefined,
     adsbdbUrl: url(env.ADSBDB_URL, 'https://api.adsbdb.com/v0'),
     commonsUrl: url(env.COMMONS_API_URL, 'https://commons.wikimedia.org/w/api.php'),

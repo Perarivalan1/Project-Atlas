@@ -61,6 +61,9 @@ const CSS = `
 @keyframes afd-pulse{0%{box-shadow:0 0 0 0 rgba(61,220,132,.55)}100%{box-shadow:0 0 0 7px rgba(61,220,132,0)}}
 .afd-close{position:absolute;right:10px;top:10px;width:28px;height:28px;border:0;border-radius:50%;background:rgba(10,15,21,.72);color:#d7e3ec;font-size:17px;line-height:1;cursor:pointer;transition:background .15s}
 .afd-close:hover{background:rgba(10,15,21,.95)}
+.afd-3d{position:absolute;left:12px;top:40px;display:flex;align-items:center;gap:6px;padding:4px 10px 4px 8px;border:1px solid rgba(127,227,245,.45);border-radius:99px;background:rgba(6,18,28,.72);color:#8fefff;font:600 11px/1 system-ui,sans-serif;letter-spacing:.04em;cursor:pointer;transition:background .15s,box-shadow .15s}
+.afd-3d:hover{background:rgba(10,30,44,.95);box-shadow:0 0 14px rgba(127,227,245,.35)}
+.afd-3d svg{width:13px;height:13px}
 .afd-tag{position:absolute;right:12px;bottom:58px;padding:2px 8px;border-radius:99px;background:rgba(10,15,21,.72);font-size:10px;color:#b8c7d3}
 .afd-id{position:absolute;left:14px;right:14px;bottom:11px}
 .afd-title{font-size:22px;font-weight:700;letter-spacing:-.01em;line-height:1.15}
@@ -109,7 +112,7 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: 
   return e
 }
 
-export function createDetailPanel(container: HTMLElement, onClose: () => void, onPhotosFailed?: () => void): DetailPanel {
+export function createDetailPanel(container: HTMLElement, onClose: () => void, onPhotosFailed?: () => void, onImmersive?: () => void): DetailPanel {
   const style = el('style')
   style.textContent = CSS
   const panel = el('aside', 'afd')
@@ -134,7 +137,13 @@ export function createDetailPanel(container: HTMLElement, onClose: () => void, o
   const title = el('div', 'afd-title')
   const sub = el('div', 'afd-sub')
   id.append(title, sub)
-  hero.append(sil, img, shade, live, close, tag, id)
+  const hologram = el('button', 'afd-3d')
+  hologram.type = 'button'
+  hologram.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M3 7l9 5 9-5M12 12v10"/></svg>'
+  hologram.append('3D hologram')
+  hologram.hidden = !onImmersive
+  hologram.addEventListener('click', () => onImmersive?.())
+  hero.append(sil, img, shade, live, hologram, close, tag, id)
 
   // body
   const body = el('div', 'afd-body')
