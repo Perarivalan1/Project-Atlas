@@ -2,6 +2,7 @@
 //   - Standalone search bar (top-left below the ATLAS wordmark)
 //   - Standalone layers/toggles dock (bottom-left)
 // Plain DOM mounted inside the map container.
+import { options } from './engine3d'
 export type Dot = 'green' | 'yellow' | 'red' | 'grey'
 
 export interface HudState {
@@ -63,6 +64,7 @@ const CSS = `
   border:1px solid rgba(255,255,255,.09);border-radius:16px;padding:11px 13px;
   box-shadow:0 12px 36px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.04)}
 .atlas-flights .af-head-lbl{font-size:9px;font-weight:600;letter-spacing:.18em;text-transform:uppercase;color:#64748b;margin-bottom:8px}
+.atlas-flights button.af-head-lbl{display:block;width:100%;padding:0;border:0;background:none;text-align:left;font-family:inherit}
 .atlas-flights .af-toggles{display:flex;flex-direction:column;gap:7px}
 .atlas-flights .af-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .atlas-flights .af-title{font-size:11px;font-weight:500;letter-spacing:.03em;color:#e2e8f0}
@@ -100,6 +102,15 @@ const CSS = `
   .atlas-flights{left:12px;bottom:max(14px,env(safe-area-inset-bottom));width:168px}
   .atlas-flights .af-card{padding:9px 11px;border-radius:14px}
   .atlas-flights .af-meta,.atlas-flights .af-foot{display:none}
+  .atlas-flights button.af-head-lbl{min-height:28px;margin:0;cursor:pointer}
+  .atlas-flights button.af-head-lbl::after{content:" +"}
+  .atlas-flights .open button.af-head-lbl::after{content:" −"}
+  .atlas-flights .af-layers:not(.open)>:not(.af-head-lbl){display:none}
+  .atlas-flights .af-toggles{gap:14px;margin-top:8px}
+  .atlas-views{max-width:calc(100vw - 16px)}
+  .atlas-views button{padding:10px 9px!important;min-width:34px}
+  /* an open flight or airport card takes the screen: clear the other controls away */
+  .maplibregl-map:has(.afd:not([hidden]),.aap:not([hidden])) :is(.atlas-search,.atlas-flights){display:none}
 }
 `
 
@@ -163,7 +174,12 @@ export function createFlightHud(container: HTMLElement, h: HudHandlers): Hud {
   panel.append(panelHead, panelList, panelNote)
 
   const card = el('div', 'af-card')
-  card.append(el('div', 'af-head-lbl', 'Layers'))
+  card.classList.add('af-layers')
+  const layersBtn = el('button', 'af-head-lbl', 'Layers')
+  layersBtn.type = 'button'
+  layersBtn.setAttribute('aria-expanded', 'false') // only collapses on phones
+  layersBtn.addEventListener('click', () => layersBtn.setAttribute('aria-expanded', String(card.classList.toggle('open'))))
+  card.append(layersBtn)
 
   const makeRow = (label: string, aria: string, initial: boolean, onClick: (next: boolean) => void) => {
     const row = el('div', 'af-row')
@@ -182,8 +198,13 @@ export function createFlightHud(container: HTMLElement, h: HudHandlers): Hud {
   const weatherSw = makeRow('Weather', 'Show live weather', false, (n) => h.onToggleWeather(n))
   const satsSw = makeRow('Satellites', 'Show live satellites', false, (n) => h.onToggleSatellites(n))
 
+  const linesSw = makeRow('Altitude lines', 'Show altitude lines in 3D', options.altitudeLines, (n) => {
+    options.altitudeLines = n
+    linesSw.sw.setAttribute('aria-checked', String(n))
+  })
+
   const toggles = el('div', 'af-toggles')
-  toggles.append(flightsSw.row, airportsSw.row, weatherSw.row, satsSw.row)
+  toggles.append(flightsSw.row, airportsSw.row, weatherSw.row, satsSw.row, linesSw.row)
 
   const divider = el('div', 'af-divider')
   const status = el('div', 'af-status')

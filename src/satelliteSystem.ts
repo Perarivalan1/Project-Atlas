@@ -6,6 +6,7 @@
 //   - CelesTrak GP JSON (stations, starlink, weather, gps-ops, visual) with real Keplerian + GMST propagation.
 //   - Automatic procedural orbital fallback if CelesTrak is slow/blocked so the 3D shell always stays alive.
 import * as THREE from 'three'
+import { acquireRenderer, drawScene, releaseRenderer } from './engine3d'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { type CustomLayerInterface, type Map as MapLibreMap } from 'maplibre-gl'
 import { modelMatrix } from './flightSky'
@@ -349,7 +350,6 @@ export function createSatelliteSystem(map: MapLibreMap): SatelliteSystem {
   const tmpCol = new THREE.Color()
   const tmpEye = new THREE.Vector3()
   const tmpProj = new THREE.Vector3()
-  const tmpOff = new THREE.Matrix4()
   let placed: Array<{ sat: SatRecord; at: THREE.Vector3; pos: SatPos }> = []
   let lastOrbitId: number | undefined
   let lastOrbitAt = 0
@@ -447,8 +447,11 @@ export function createSatelliteSystem(map: MapLibreMap): SatelliteSystem {
     type: 'custom',
     renderingMode: '3d',
     onAdd(_map, gl) {
-      renderer = new THREE.WebGLRenderer({ canvas: map.getCanvas(), context: gl as WebGL2RenderingContext, antialias: true })
-      renderer.autoClear = false
+      renderer = acquireRenderer(map, gl)
+    },
+    onRemove() {
+      releaseRenderer(map)
+      renderer = undefined
     },
     render(_gl, args) {
       if (!enabled || !renderer || !sats.length) return
@@ -529,14 +532,7 @@ export function createSatelliteSystem(map: MapLibreMap): SatelliteSystem {
 
       earth.visible = globe
       earth.position.copy(origin).negate()
-      camera.projectionMatrix
-        .fromArray(args.defaultProjectionData.mainMatrix as unknown as number[])
-        .multiply(tmpOff.makeTranslation(origin.x, origin.y, origin.z))
-
-      renderer.resetState()
-      renderer.setViewport(0, 0, map.getCanvas().width, map.getCanvas().height)
-      renderer.clearDepth()
-      renderer.render(scene, camera)
+      drawScene(renderer, map, args, origin, scene, camera)
 
       // Keep satellites orbiting continuously at 60 fps
       map.triggerRepaint()

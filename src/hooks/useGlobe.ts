@@ -78,6 +78,7 @@ export function useGlobe() {
       maxZoom: GLOBE_DEFAULTS.maxZoom,
       maxPitch: 85, // tilt low enough to see aircraft from the side and from underneath
       attributionControl: { compact: true },
+      canvasContextAttributes: { antialias: true }, // smooth model edges
       pitchWithRotate: true,
       dragRotate: true,
     })

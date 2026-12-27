@@ -47,7 +47,7 @@ export interface DetailPanel {
 
 const CSS = `
 .afd{position:absolute;z-index:8;right:18px;top:18px;width:min(344px,calc(100% - 36px));max-height:calc(100% - 36px);overflow:auto;
-  color:#f1f5f9;background:rgba(8,12,20,.78);backdrop-filter:blur(26px) saturate(160%);-webkit-backdrop-filter:blur(26px) saturate(160%);
+  color:#f1f5f9;background:rgba(8,12,20,.94);
   border:1px solid rgba(255,255,255,.09);border-radius:20px;
   box-shadow:0 20px 60px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.05);
   font:13px/1.4 "Inter",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;scrollbar-width:none;animation:afd-in .26s cubic-bezier(.22,1,.36,1)}
@@ -61,12 +61,12 @@ const CSS = `
 .afd-sil svg{width:84px;height:84px;transform:rotate(-35deg)}
 .afd-shade{position:absolute;inset:0;background:linear-gradient(to top,rgba(8,12,20,.96) 0%,rgba(8,12,20,.42) 45%,rgba(8,12,20,.08) 100%)}
 .afd-live{position:absolute;left:14px;top:14px;display:flex;align-items:center;gap:6px;padding:4px 10px 4px 8px;border-radius:99px;
-  background:rgba(8,12,20,.65);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.09);
+  background:rgba(8,12,20,.65);border:1px solid rgba(255,255,255,.09);
   font:600 10px/1 "Inter",system-ui,sans-serif;letter-spacing:.12em;text-transform:uppercase;color:#e2e8f0}
 .afd-dot{width:6px;height:6px;border-radius:50%;background:#34d399;animation:afd-pulse 1.8s ease-out infinite}
 @keyframes afd-pulse{0%{box-shadow:0 0 0 0 rgba(52,211,153,.6)}100%{box-shadow:0 0 0 7px rgba(52,211,153,0)}}
 .afd-close{position:absolute;right:12px;top:12px;width:30px;height:30px;border:1px solid rgba(255,255,255,.1);border-radius:50%;
-  background:rgba(8,12,20,.65);backdrop-filter:blur(12px);color:#e2e8f0;font-size:17px;line-height:1;cursor:pointer;transition:background .15s,transform .15s}
+  background:rgba(8,12,20,.65);color:#e2e8f0;font-size:17px;line-height:1;cursor:pointer;transition:background .15s,transform .15s}
 .afd-close:hover{background:rgba(15,23,42,.92);transform:scale(1.04)}
 .afd-tag{position:absolute;right:14px;bottom:62px;padding:3px 9px;border-radius:99px;background:rgba(8,12,20,.72);
   border:1px solid rgba(255,255,255,.08);font-size:9.5px;letter-spacing:.06em;text-transform:uppercase;color:#cbd5e1}

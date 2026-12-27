@@ -965,7 +965,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       const facing = cl * Math.cos(lon) * cx + cl * Math.sin(lon) * cy + Math.sin(lat) * cz
       if (a.hex === selected) continue // drawn as a marker, see markerLoop
       if (facing < minDot) continue
-      if (dim === '3d' && enabled && (!at || distanceNm({ lat: at[1], lon: at[0] }, { lat: p[1], lon: p[0] }) <= NEAR_NM)) models.push({ hex: a.hex, lon: p[0], lat: p[1], altFt: typeof a.alt === 'number' ? a.alt : 0, headingDeg: a.track ?? 0 })
+      if (dim === '3d' && enabled && (!at || distanceNm({ lat: at[1], lon: at[0] }, { lat: p[1], lon: p[0] }) <= NEAR_NM)) models.push({ hex: a.hex, lon: p[0], lat: p[1], altFt: typeof a.alt === 'number' ? a.alt : 0, headingDeg: a.track ?? 0, speedKt: stale || a.alt === 'ground' ? 0 : a.gs ?? 0 })
       features.push({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: p },
