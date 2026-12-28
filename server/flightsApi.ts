@@ -24,8 +24,9 @@ export interface FlightsConfig {
   adsbFiUrl: string
   airplanesLiveUrl: string
   openskyUrl: string
-  openskyUser?: string
-  openskyPass?: string
+  openskyTokenUrl: string
+  openskyClientId?: string
+  openskyClientSecret?: string
   pollMs: number // how long a snapshot stays fresh (also the browser's poll interval)
 }
 
@@ -124,6 +125,9 @@ interface Guard {
 const newGuard = (label: string): Guard => ({ label, blockedUntil: 0, blockInfo: null, failures: 0 })
 
 const MAX_BACKOFF_MS = 15 * 60_000
+// A worldwide OpenSky call costs 4 credits; at most one per 90 s is 3,840 a day, under the 4,000 allowance.
+const OPENSKY_TTL_MS = 90_000
+const MAX_POSITION_AGE_S = 180
 const USER_AGENT = 'ATLAS-globe/1.0 (personal project; contact via GitHub)'
 
 export function readConfig(env: Record<string, string | undefined>, _cwd: string): FlightsConfig {
@@ -141,8 +145,9 @@ export function readConfig(env: Record<string, string | undefined>, _cwd: string
     adsbFiUrl: url(env.ADSBFI_URL, 'https://opendata.adsb.fi/api/v3'),
     airplanesLiveUrl: url(env.AIRPLANESLIVE_URL, 'https://api.airplanes.live/v2'),
     openskyUrl: url(env.OPENSKY_URL, 'https://opensky-network.org/api'),
-    openskyUser: env.OPENSKY_USERNAME?.trim() || undefined,
-    openskyPass: env.OPENSKY_PASSWORD?.trim() || undefined,
+    openskyTokenUrl: url(env.OPENSKY_TOKEN_URL, 'https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token'),
+    openskyClientId: env.OPENSKY_CLIENT_ID?.trim() || undefined,
+    openskyClientSecret: env.OPENSKY_CLIENT_SECRET?.trim() || undefined,
     metarUrl: url(env.METAR_URL, 'https://aviationweather.gov/api/data/metar'),
     // Keep the browser and shared snapshot cache on a 60-second refresh by default.
     pollMs: Math.max(10, num(env.FLIGHTS_POLL_SECONDS, 60)) * 1000,
@@ -512,14 +517,40 @@ export function createFlightsHandler(cfg: FlightsConfig) {
     ]
   }
 
-  /** Fetches true worldwide live aircraft positions from OpenSky Network (anonymous or free account). */
+  // ---- OpenSky OAuth2 (client credentials) ----
+  let token: { value: string; expiresAt: number } | null = null
+
+  /** Bearer header for OpenSky, or nothing (anonymous) when no client is configured or the login fails. */
+  async function openSkyAuth(): Promise<Record<string, string>> {
+    const { openskyClientId: id, openskyClientSecret: secret } = cfg
+    if (!id || !secret) return {}
+    if (!token || Date.now() >= token.expiresAt) {
+      try {
+        const r = await fetch(cfg.openskyTokenUrl, {
+          method: 'POST',
+          body: new URLSearchParams({ grant_type: 'client_credentials', client_id: id, client_secret: secret }),
+          signal: AbortSignal.timeout(10_000),
+        })
+        const body = r.ok ? ((await r.json()) as { access_token?: unknown; expires_in?: unknown }) : null
+        if (typeof body?.access_token !== 'string') {
+          console.warn(`[atlas-flights] OpenSky login failed (${r.status}), using anonymous access`)
+          return {}
+        }
+        // renew one minute early
+        token = { value: body.access_token, expiresAt: Date.now() + ((num(body.expires_in) ?? 1800) - 60) * 1000 }
+      } catch (e) {
+        console.warn(`[atlas-flights] OpenSky login unreachable${causeOf(e)}, using anonymous access`)
+        return {}
+      }
+    }
+    return { authorization: `Bearer ${token.value}` }
+  }
+
+  /** Fetches worldwide live aircraft positions from OpenSky Network (anonymous or with an API client). */
   async function fetchOpenSkyWorld(): Promise<Snapshot> {
     let res: Response
     try {
-      const auth =
-        cfg.openskyUser && cfg.openskyPass
-          ? { authorization: `Basic ${Buffer.from(`${cfg.openskyUser}:${cfg.openskyPass}`).toString('base64')}` }
-          : {}
+      const auth = await openSkyAuth()
       res = await fetch(`${cfg.openskyUrl}/states/all`, {
         headers: { accept: 'application/json', 'user-agent': USER_AGENT, ...auth },
         signal: AbortSignal.timeout(12_000),
@@ -528,6 +559,7 @@ export function createFlightsHandler(cfg: FlightsConfig) {
       const timedOut = e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
       return fail(osky, { kind: timedOut ? 'timeout' : 'network', message: 'OpenSky unreachable' }, true)
     }
+    if (res.status === 401) token = null // fetch a fresh one next time
     if (res.status === 429) {
       await res.body?.cancel()
       return fail(osky, { kind: 'rate_limited', message: 'OpenSky rate limit reached', retryAfter: Math.min(parseRetryAfter(res) ?? 120, 900) }, true)
@@ -557,15 +589,22 @@ export function createFlightsHandler(cfg: FlightsConfig) {
     let firstInfo: ErrorInfo | undefined
 
     const absorb = (snap: Snapshot) => {
-      usedProviders.push(snap.provider)
-      if (snap.time > latestTime) latestTime = snap.time
-      for (const r of snap.rows) {
+      // Ages are relative to each source's own snapshot time: restate them against the shared one
+      const lag = Math.max(0, latestTime - snap.time)
+      let used = false
+      for (const row of snap.rows) {
+        const age = row[11] + lag
+        if (age > MAX_POSITION_AGE_S) continue
+        const r: WorldRow = [...row]
+        r[11] = age
+        used = true
         const existing = merged.get(r[0])
         // Always keep the freshest report (smallest ageS); prefer higher-precision ADS-B over OpenSky on ties
         if (!existing || r[11] < existing[11] || (r[11] === existing[11] && existing[10] === 'OpenSky' && r[10] !== 'OpenSky')) {
           merged.set(r[0], r)
         }
       }
+      if (used) usedProviders.push(snap.provider)
     }
 
     const tasks: Array<Promise<Snapshot | null>> = []
@@ -573,7 +612,7 @@ export function createFlightsHandler(cfg: FlightsConfig) {
     // 1. On wide/globe view, pull true worldwide live aircraft from OpenSky Network (cached for 25s)
     if (circles > 1 && osky.blockedUntil <= Date.now()) {
       tasks.push(
-        cached('osky:all', 25_000, osky, () => fetchOpenSkyWorld())
+        cached('osky:all', OPENSKY_TTL_MS, osky, () => fetchOpenSkyWorld())
           .then((r) => r.entry.value)
           .catch(() => null),
       )
@@ -581,7 +620,8 @@ export function createFlightsHandler(cfg: FlightsConfig) {
 
     // 2. Pull high-density regional ADS-B from the first healthy provider + secondary backup in parallel when zoomed in
     const regional = async (): Promise<Snapshot | null> => {
-      for (const prov of [PRIMARY, AIRPLANES_LIVE, BACKUP]) {
+      // When zoomed in, airplanes.live is already asked by the cross-fill below: don't call it twice
+      for (const prov of circles <= 1 ? [PRIMARY, BACKUP] : [PRIMARY, AIRPLANES_LIVE, BACKUP]) {
         if (prov.guard.blockedUntil > Date.now() && prov.guard.blockInfo) {
           firstInfo ??= { ...prov.guard.blockInfo, retryAfter: Math.ceil((prov.guard.blockedUntil - Date.now()) / 1000) }
           continue
@@ -604,7 +644,9 @@ export function createFlightsHandler(cfg: FlightsConfig) {
     }
 
     const results = await Promise.all(tasks)
-    for (const snap of results) if (snap && snap.rows.length) absorb(snap)
+    const snaps = results.filter((s): s is Snapshot => s !== null && s.rows.length > 0)
+    latestTime = Math.max(latestTime, ...snaps.map((s) => s.time))
+    snaps.forEach(absorb)
 
     if (!merged.size) {
       throw new FlightsError(firstInfo ?? { kind: 'upstream_error', message: 'No flight data source available' })

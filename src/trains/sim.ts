@@ -8,6 +8,8 @@ export interface TrainData {
   stations: Array<[code: string, name: string, lon: number, lat: number]>
   segments: number[][] // station indices from one halt to the next
   approx: number[]
+  /** real track between two neighbouring stations, keyed "low-high": deltas in 1e-5 degrees */
+  tracks?: Record<string, number[]>
   /** days: bit 0 = Sunday. times: [arr0, dep0, arr1, dep1, ...] minutes after 00:00 of the origin day */
   trains: Array<[no: string, name: string, type: number, days: number, segs: number[], times: number[]]>
 }
@@ -162,11 +164,34 @@ export function stateAt(times: number[], minute: number, legKm: (leg: number) =>
 
 export const stationPos = (data: TrainData, i: number): LngLat => [data.stations[i][2], data.stations[i][3]]
 
+/** The line from station `a` to station `b`: along real track when known, otherwise straight. */
+export function hopPoints(data: TrainData, a: number, b: number): LngLat[] {
+  const deltas = data.tracks?.[a < b ? `${a}-${b}` : `${b}-${a}`]
+  if (!deltas) return [stationPos(data, a), stationPos(data, b)]
+  const pts: LngLat[] = []
+  for (let i = 0, x = 0, y = 0; i < deltas.length; i += 2) pts.push([(x += deltas[i]) / 1e5, (y += deltas[i + 1]) / 1e5])
+  return a < b ? pts : pts.reverse()
+}
+
+/** Hops joined end to end; `ends[k]` is the vertex where station `nodes[k]` is reached. */
+export function joinHops(data: TrainData, nodes: number[]): { pts: LngLat[]; ends: number[] } {
+  const pts: LngLat[] = []
+  const ends = [0]
+  for (let i = 0; i + 1 < nodes.length; i++) {
+    for (const p of hopPoints(data, nodes[i], nodes[i + 1])) {
+      const last = pts[pts.length - 1]
+      if (!last || last[0] !== p[0] || last[1] !== p[1]) pts.push(p)
+    }
+    ends.push(pts.length - 1)
+  }
+  return { pts, ends }
+}
+
 export function makeGeometry(data: TrainData) {
   const cache = new Map<number, Line>()
   const segment = (id: number): Line => {
     let line = cache.get(id)
-    if (!line) cache.set(id, (line = makeLine(data.segments[id].map((s) => stationPos(data, s)))))
+    if (!line) cache.set(id, (line = makeLine(joinHops(data, data.segments[id]).pts)))
     return line
   }
   /** Station index of halt `k` of a train. */

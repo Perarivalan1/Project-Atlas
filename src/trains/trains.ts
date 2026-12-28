@@ -1,11 +1,10 @@
 // Live-style train layer for India: every train is placed from its timetable. The selected train also gets
-// real rail geometry (OpenStreetMap) and, when the server has a RailRadar key, its reported delay.
+// its reported delay when the server has a RailRadar key. Trains run on the track lines in tracks.json.
 import type { FeatureCollection } from 'geojson'
 import { Marker, Popup, type GeoJSONSource, type Map as MapLibreMap, type MapMouseEvent } from 'maplibre-gl'
 import { createTrainHologram, stockFor, type Stock } from './hologram'
-import { snapHop } from './snap'
 import {
-  activeRuns, clockText, istNow, lengthKm, makeGeometry, makeLine, pointAt, runFor, slice, startDate, stationPos,
+  activeRuns, clockText, istNow, joinHops, lengthKm, makeGeometry, makeLine, pointAt, runFor, slice, startDate,
   stateAt, type Line, type LngLat, type Run, type TrainData,
 } from './sim'
 
@@ -21,6 +20,8 @@ const COLOURS: Record<Stock, string> = { vandebharat: '#e0f2fe', premium: '#fb71
 const VIEWS = { Chase: { turn: -32, pitch: 72, zoom: 17.4 }, Side: { turn: -90, pitch: 74, zoom: 17.2 }, Top: { turn: 0, pitch: 0, zoom: 16.8 } }
 
 const CSS = `
+.atr-tip .maplibregl-popup-content{background:rgba(8,12,20,.92);color:#e2e8f0;border:1px solid rgba(255,255,255,.12);border-radius:10px;padding:6px 10px;font:600 12px "Inter",system-ui,sans-serif;box-shadow:0 8px 28px rgba(0,0,0,.4)}
+.atr-tip .maplibregl-popup-tip{display:none}
 .atr{position:absolute;font:12px/1.45 "Inter",system-ui,sans-serif;color:#e2e8f0;background:rgba(8,12,20,.76);backdrop-filter:blur(20px) saturate(150%);-webkit-backdrop-filter:blur(20px) saturate(150%);border:1px solid rgba(255,255,255,.09);box-shadow:0 8px 28px rgba(0,0,0,.38);z-index:7}
 .atr[hidden]{display:none}
 .atr button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
@@ -106,8 +107,6 @@ export function addTrains(map: MapLibreMap): () => void {
     line: Line
     /** km along `line` of each halt */
     stopKm: number[]
-    snapped: Map<string, LngLat[]>
-    asked: Set<string>
     live?: Live
     liveNote?: string
     showStops: boolean
@@ -139,13 +138,13 @@ export function addTrains(map: MapLibreMap): () => void {
   const card = el('div', 'atr atr-card')
   card.hidden = true
   host.append(search, dimBar, status, card)
-  const tip = new Popup({ closeButton: false, closeOnClick: false, offset: 12, className: 'atlas-flight-tip' })
+  const tip = new Popup({ closeButton: false, closeOnClick: false, offset: 12, className: 'atr-tip' })
 
   // ---- map layers ----
   if (!map.hasImage('atlas-train')) map.addImage('atlas-train', trainIcon(), { pixelRatio: 2, sdf: true })
   map.addSource(ROUTE, { type: 'geojson', data: EMPTY })
   map.addSource(STOPS, { type: 'geojson', data: EMPTY })
-  map.addSource(SRC, { type: 'geojson', data: EMPTY, attribution: 'Trains: timetable simulation · RailGrid India · © OpenStreetMap contributors' })
+  map.addSource(SRC, { type: 'geojson', data: EMPTY, attribution: 'Trains: timetable simulation · RailGrid India · tracks: INDIAN-SHAPEFILES' })
   map.addLayer({ id: `${ROUTE}-casing`, type: 'line', source: ROUTE, paint: { 'line-color': '#020a14', 'line-width': 6, 'line-opacity': 0.6 } })
   map.addLayer({ id: ROUTE, type: 'line', source: ROUTE, paint: { 'line-color': ['case', ['get', 'done'], '#38bdf8', '#cbd5e1'], 'line-width': 2.6 } })
   map.addLayer({ id: STOPS, type: 'circle', source: STOPS, paint: { 'circle-radius': 3.5, 'circle-color': '#08121f', 'circle-stroke-color': '#e2e8f0', 'circle-stroke-width': 1.4 } })
@@ -208,53 +207,14 @@ export function addTrains(map: MapLibreMap): () => void {
   }
 
   // ---- selected train ----
-  /** The route through all passing stations, with any hop we have snapped to the rails replaced. */
+  /** The whole route, through every passing station. */
   function buildRoute(s: Selection) {
     const segs = data!.trains[s.run.train][4]
-    const pts: LngLat[] = []
-    const ends: number[] = [0]
-    for (const id of segs) {
-      const nodes = data!.segments[id]
-      for (let i = 0; i + 1 < nodes.length; i++) {
-        const hop = s.snapped.get(`${nodes[i]}-${nodes[i + 1]}`) ?? [stationPos(data!, nodes[i]), stationPos(data!, nodes[i + 1])]
-        pts.push(...(pts.length ? hop.slice(1) : hop))
-      }
-      ends.push(pts.length - 1)
-    }
+    const nodes = [data!.segments[segs[0]][0], ...segs.flatMap((id) => data!.segments[id].slice(1))]
+    const { pts, ends } = joinHops(data!, nodes)
     s.line = makeLine(pts)
-    s.stopKm = ends.map((i) => s.line.km[Math.max(0, i)])
-  }
-
-  /** Asks for real rail geometry for the hops around the train. */
-  function snapAround(s: Selection) {
-    const hops = data!.trains[s.run.train][4].flatMap((id) => {
-      const n = data!.segments[id]
-      return n.slice(1).map((b, i) => [n[i], b] as const)
-    })
-    const head = headKm(s)
     let at = 0
-    let travelled = 0
-    for (; at < hops.length - 1; at++) {
-      const [a, b] = hops[at]
-      const line = makeLine(s.snapped.get(`${a}-${b}`) ?? [stationPos(data!, a), stationPos(data!, b)])
-      if (travelled + lengthKm(line) > head) break
-      travelled += lengthKm(line)
-    }
-    for (const [a, b] of [hops[at], hops[at - 1], hops[at + 1], hops[at + 2]].filter(Boolean)) {
-      const key = `${a}-${b}`
-      if (s.asked.has(key)) continue
-      s.asked.add(key)
-      void snapHop(stationPos(data!, a), stationPos(data!, b)).then((path) => {
-        if (!path) {
-          window.setTimeout(() => s.asked.delete(key), 60_000)
-          return
-        }
-        if (stopped || sel !== s) return
-        s.snapped.set(key, path)
-        buildRoute(s)
-        drawRoute(s)
-      })
-    }
+    s.stopKm = [0, ...segs.map((id) => s.line.km[ends[(at += data!.segments[id].length - 1)]])]
   }
 
   function drawRoute(s: Selection) {
@@ -299,10 +259,9 @@ export function addTrains(map: MapLibreMap): () => void {
       drawFleet()
       return
     }
-    sel = { run, line: makeLine([]), stopKm: [], snapped: new Map(), asked: new Set(), showStops: false }
+    sel = { run, line: makeLine([]), stopKm: [], showStops: false }
     buildRoute(sel)
     drawRoute(sel)
-    snapAround(sel)
     loadLive(sel)
     const dot = el('div')
     dot.style.cssText = `width:34px;height:34px;border:1.5px solid ${COLOURS[stockOf(run.train)]};border-radius:50%;display:grid;place-items:center;pointer-events:none;box-shadow:0 0 14px rgba(56,189,248,.5)`
@@ -560,18 +519,20 @@ export function addTrains(map: MapLibreMap): () => void {
     if (now - cardAt > 2000) {
       cardAt = now
       drawRoute(sel)
-      snapAround(sel)
       if (!holding && !card.matches(':hover')) renderCard()
     }
   }
 
-  void fetch('/trains/india.json', { signal: abort.signal })
-    .then((r) => {
-      if (!r.ok) throw new Error(`HTTP ${r.status}`)
-      return r.json() as Promise<TrainData>
-    })
-    .then((body) => {
+  const getJson = async (url: string) => {
+    const r = await fetch(url, { signal: abort.signal })
+    if (!r.ok) throw new Error(`HTTP ${r.status}`)
+    return r.json()
+  }
+  // without the track file the trains still run, on straight lines between stations
+  void Promise.all([getJson('/trains/india.json') as Promise<TrainData>, getJson('/trains/tracks.json').catch(() => undefined)])
+    .then(([body, tracks]) => {
       if (stopped) return
+      body.tracks = tracks
       data = body
       geo = makeGeometry(body)
       drawFleet()
