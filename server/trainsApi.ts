@@ -24,7 +24,7 @@ export function positionOf(d: Report) {
 }
 
 function validDate(value: string): boolean {
-  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(value)) return false
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
   const parsed = new Date(`${value}T00:00:00.000Z`)
   return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
 }
@@ -43,7 +43,7 @@ export function createTrainsHandler(env: Record<string, string | undefined>) {
       res.end(JSON.stringify(body))
     }
 
-    const match = /^\\/live\\/(\\d{5})$/.exec(url.pathname)
+    const match = /^\/live\/(\d{5})$/.exec(url.pathname)
     const date = url.searchParams.get('date') ?? ''
     if (req.method !== 'GET' || !match || !validDate(date)) return send(400, { error: 'A valid train number and YYYY-MM-DD date are required.' })
     if (!key) return send(200, { available: false, reason: 'Live delay is off (no RailRadar key on the server).' })
