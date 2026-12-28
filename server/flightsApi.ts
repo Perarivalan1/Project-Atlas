@@ -1073,7 +1073,17 @@ export function createFlightsHandler(cfg: FlightsConfig) {
       ...meta(r),
       provider: r.entry.value.provider,
       coverage: 'region' as const,
-      attribution: r.entry.value.provider === 'adsb.fi' ? 'Flight data: adsb.fi, https://adsb.fi' : 'Flight data: adsb.lol, https://adsb.lol',
+      attribution: (() => {
+        const names = r.entry.value.provider.split(' + ')
+        const sources: Record<string, string> = {
+          'adsb.lol': 'adsb.lol (https://adsb.lol)',
+          'adsb.fi': 'adsb.fi (https://adsb.fi)',
+          'airplanes.live': 'Airplanes.live (https://airplanes.live)',
+          OpenSky: 'OpenSky Network (https://opensky-network.org)',
+        }
+        const labels = [...new Set(names.map((name) => sources[name]).filter(Boolean))]
+        return labels.length ? `Flight data: ${labels.join('; ')}` : 'Flight data: community ADS-B sources'
+      })(),
       time: r.entry.value.time,
       count: r.entry.value.rows.length,
       rows: r.entry.value.rows,
