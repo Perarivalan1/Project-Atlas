@@ -29,7 +29,7 @@ const MAX_BACKOFF_MS = 15 * 60_000
 const NEAR_NM = 80 // keep nearby aircraft visible beside the locked 3D flight
 const SMOOTH_ZOOM = 6 // from this zoom on (and with few aircraft in view) icons are redrawn ~30 times a second
 const SMOOTH_MAX_AIRCRAFT = 600
-const SMOOTH_FRAME_MS = 100
+const SMOOTH_FRAME_MS = 50 // ~20 fps; keeps motion smoother without forcing a 30 fps GeoJSON update loop
 
 export interface FlightStatus {
   count: number
