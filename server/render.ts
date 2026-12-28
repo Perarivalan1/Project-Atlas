@@ -21,7 +21,11 @@ const server = createServer((req, res) => {
 
   if (pathname.startsWith('/api/trains/')) {
     req.url = originalUrl.slice('/api/trains'.length)
-    void trainsHandler(req, res)
+    void trainsHandler(req, res).catch((error: unknown) => {
+      console.error('[ATLAS] Train API error:', error)
+      if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
+      if (!res.writableEnded) res.end(JSON.stringify({ error: 'Internal server error' }))
+    })
     return
   }
 
