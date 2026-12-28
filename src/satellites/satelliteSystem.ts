@@ -6,10 +6,10 @@
 //   - CelesTrak GP JSON (stations, starlink, weather, gps-ops, visual) with real Keplerian + GMST propagation.
 //   - Automatic procedural orbital fallback if CelesTrak is slow/blocked so the 3D shell always stays alive.
 import * as THREE from 'three'
-import { acquireRenderer, drawScene, releaseRenderer } from './engine3d'
+import { acquireRenderer, drawScene, releaseRenderer } from '../core/engine3d'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { type CustomLayerInterface, type Map as MapLibreMap } from 'maplibre-gl'
-import { modelMatrix } from './flightSky'
+import { modelMatrix } from '../flights/flightSky'
 
 export interface SatelliteSystem {
   setEnabled(on: boolean): void

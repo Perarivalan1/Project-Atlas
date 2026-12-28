@@ -4,7 +4,7 @@ import * as maplibregl from 'maplibre-gl'
 import { setWorkerUrl } from 'maplibre-gl'
 import maplibreWorker from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
 import { GLOBE_DEFAULTS, GLOBE_STYLE } from '../config/mapConfig'
-import { addLiveFlights } from '../flights'
+import { addLiveFlights } from '../flights/flights'
 
 export interface GlobeView {
   lng: number

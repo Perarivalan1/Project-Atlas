@@ -2,7 +2,7 @@
 //   - Standalone search bar (top-left below the ATLAS wordmark)
 //   - Standalone layers/toggles dock (bottom-left)
 // Plain DOM mounted inside the map container.
-import { options } from './engine3d'
+import { options } from '../core/engine3d'
 export type Dot = 'green' | 'yellow' | 'red' | 'grey'
 
 export interface HudState {

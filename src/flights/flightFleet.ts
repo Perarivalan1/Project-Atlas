@@ -1,6 +1,6 @@
 // 3D mode: every flight in view as a model, sized by altitude, drawn with instancing so thousands stay cheap.
 import * as THREE from 'three'
-import { acquireRenderer, drawScene, options, releaseRenderer } from './engine3d'
+import { acquireRenderer, drawScene, options, releaseRenderer } from '../core/engine3d'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { type CustomLayerInterface, type Map as MapLibreMap } from 'maplibre-gl'
 import { colour, createAirliner, createAltitudeLegend, modelMatrix, modelMatrixInto } from './flightSky'

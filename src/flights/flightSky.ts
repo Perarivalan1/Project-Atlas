@@ -1,10 +1,10 @@
 // Holographic selected flight, drawn on the real MapLibre globe: aircraft and flown path.
 import * as THREE from 'three'
-import { acquireRenderer, drawScene, options, releaseRenderer } from './engine3d'
+import { acquireRenderer, drawScene, options, releaseRenderer } from '../core/engine3d'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { MercatorCoordinate, type CustomLayerInterface, type Map as MapLibreMap } from 'maplibre-gl'
 import { loadAircraftModelFor } from './flightModel'
-import { createStormFx } from './stormFx'
+import { createStormFx } from '../weather/stormFx'
 
 export interface SkyFrame {
   hex: string

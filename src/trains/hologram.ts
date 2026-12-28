@@ -1,8 +1,8 @@
 // 3D hologram of the selected train: every car is placed on the track on its own, so the train bends on curves.
 import * as THREE from 'three'
 import type { CustomLayerInterface, Map as MapLibreMap } from 'maplibre-gl'
-import { acquireRenderer, drawScene, releaseRenderer } from '../engine3d'
-import { modelMatrix } from '../flightSky'
+import { acquireRenderer, drawScene, releaseRenderer } from '../core/engine3d'
+import { modelMatrix } from '../flights/flightSky'
 import { pointAt, type Line, type LngLat } from './sim'
 
 export const HOLO_LAYER = 'atlas-train-hologram'

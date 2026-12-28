@@ -3,7 +3,7 @@
 import * as THREE from 'three'
 import type { Map as MapLibreMap } from 'maplibre-gl'
 import { createCloudVolume } from './cloudVolume'
-import { clock } from './replay'
+import { clock } from '../flights/replay'
 
 export interface StormState {
   show: boolean

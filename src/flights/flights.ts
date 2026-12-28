@@ -13,9 +13,9 @@ import { createAirportPanel, type AirportCardData, type BoardRow, type TrafficRo
 import { createDetailPanel, type DetailData, type DetailStat } from './flightDetail'
 import { RAD, bearingDeg, clampLat, crossTrackNm, distanceNm, formatDuration, wrapLon } from './flightGeo'
 import { createFlightHud, type Dot } from './flightHud'
-import { createWeatherSystem } from './weatherSystem'
+import { createWeatherSystem } from '../weather/weatherSystem'
 import { createReplay } from './replay'
-import { createSatelliteSystem } from './satelliteSystem'
+import { createSatelliteSystem } from '../satellites/satelliteSystem'
 
 const API = '/api/flights'
 const ID = 'flights'
