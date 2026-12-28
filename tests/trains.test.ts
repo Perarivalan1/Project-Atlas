@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { activeRuns, istNow, makeGeometry, makeLine, pointAt, profile, runFor, stateAt, type TrainData } from '../src/trains/sim.ts'
-import { routeOnRails } from '../src/trains/snap.ts'
+import { activeRuns, istNow, makeGeometry, makeLine, pointAt, profile, runFor, stateAt, hopPoints, joinHops, reportedKm, stateFromKm, type TrainData } from '../src/trains/sim.ts'
 
 const ist = (s: string) => Date.parse(`${s}+05:30`)
 const data = JSON.parse(readFileSync(new URL('../public/trains/india.json', import.meta.url), 'utf8')) as TrainData
@@ -73,9 +72,24 @@ test('points along a line', () => {
   assert.ok(Math.abs(pointAt(line, 0).heading - 90) < 0.5)
 })
 
-test('rail snapping follows the track, not the straight line', () => {
-  const g = (pts: number[][]) => pts.map(([lon, lat]) => ({ lon, lat }))
-  const ways = [{ type: 'way', nodes: [1, 2, 3], geometry: g([[77, 28], [77.05, 28.02], [77.1, 28]]) }]
-  assert.equal(routeOnRails(ways, [77, 28], [77.1, 28])?.length, 3)
-  assert.equal(routeOnRails([], [77, 28], [77.1, 28]), null)
+test('track geometry follows the rails and reverses cleanly', () => {
+  const tracked = { ...data, tracks: JSON.parse(readFileSync(new URL('../public/trains/tracks.json', import.meta.url), 'utf8')) as Record<string, number[]> }
+  const [a, b] = Object.keys(tracked.tracks)[0].split('-').map(Number)
+  assert.deepEqual(hopPoints(tracked, b, a), hopPoints(tracked, a, b).reverse())
+  const nodes = [0, ...data.trains[find('12951')][4].flatMap((id) => data.segments[id])]
+  nodes.shift()
+  const { pts, ends } = joinHops(tracked, nodes)
+  assert.equal(ends.length, nodes.length)
+  assert.ok(pts.length > nodes.length * 3, String(pts.length))
+})
+
+test('a reported position is placed on the route', () => {
+  const nodes: Array<[string, number]> = [['A', 0], ['B', 40], ['C', 100]]
+  const report = { code: 'B', km: 12, atStation: false }
+  assert.equal(reportedKm(nodes, report, 0), 52)
+  assert.equal(reportedKm(nodes, { ...report, code: 'Z' }, 0), undefined)
+  const st = stateFromKm([0, 100], 52, false, 80)
+  assert.deepEqual([st.leg, st.f, st.phase, st.speedKmh], [0, 0.52, 'running', 80])
+  assert.equal(stateFromKm([0, 40, 100], 40, true, 0).phase, 'halted')
+  assert.equal(stateFromKm([0, 40, 100], 100, true, 0).phase, 'arrived')
 })

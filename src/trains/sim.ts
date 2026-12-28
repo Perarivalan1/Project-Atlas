@@ -187,6 +187,38 @@ export function joinHops(data: TrainData, nodes: number[]): { pts: LngLat[]; end
   return { pts, ends }
 }
 
+/** A position reported by RailRadar: a station, and how far the train is past it. */
+export interface Report {
+  code: string
+  km: number
+  atStation: boolean
+  speedKmh?: number
+}
+
+/**
+ * Where a report falls on a route, in km. `nodes` are the route's stations with their km.
+ * `expected` picks the right one when a route passes a station twice. Undefined if the station is not on the route.
+ */
+export function reportedKm(nodes: Array<[code: string, km: number]>, r: Report, expected: number): number | undefined {
+  const end = nodes[nodes.length - 1]?.[1]
+  const found = nodes.filter(([code]) => code === r.code).map(([, km]) => Math.min(end, km + r.km))
+  return found.sort((a, b) => Math.abs(a - expected) - Math.abs(b - expected))[0]
+}
+
+/** The state of a train that was reported `km` along its route. */
+export function stateFromKm(stopKm: number[], km: number, atStation: boolean, speedKmh: number): State {
+  const stops = stopKm.length
+  const halt = atStation ? stopKm.findIndex((s) => Math.abs(s - km) < 0.3) : -1
+  let prev = 0
+  while (prev < stops - 1 && stopKm[prev + 1] <= km) prev++
+  if (halt >= 0) prev = halt
+  const leg = Math.min(prev, stops - 2)
+  const span = stopKm[leg + 1] - stopKm[leg]
+  const f = halt >= 0 ? (halt === stops - 1 ? 1 : 0) : Math.max(0, Math.min(1, span > 0 ? (km - stopKm[leg]) / span : 0))
+  const phase = prev === stops - 1 ? 'arrived' : halt >= 0 ? 'halted' : 'running'
+  return { leg, f, halted: phase !== 'running', speedKmh: atStation ? 0 : speedKmh, prevStop: prev, nextStop: Math.min(prev + 1, stops - 1), phase }
+}
+
 export function makeGeometry(data: TrainData) {
   const cache = new Map<number, Line>()
   const segment = (id: number): Line => {
