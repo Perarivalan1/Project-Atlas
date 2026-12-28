@@ -5,6 +5,10 @@
     {
       "source": "/api/flights/:path*",
       "destination": "https://project-atlas-9dms.onrender.com/api/flights/:path*"
+    },
+    {
+      "source": "/api/trains/:path*",
+      "destination": "https://project-atlas-9dms.onrender.com/api/trains/:path*"
     }
   ]
 }

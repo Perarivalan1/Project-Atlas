@@ -71,7 +71,7 @@ export default function App() {
           <span className="h-1.5 w-1.5 rounded-full bg-accent shadow-[0_0_8px_rgba(56,189,248,0.85)]" />
           <div className="text-[13px] font-semibold tracking-[0.36em] text-ink sm:text-[14px]">ATLAS</div>
         </div>
-        <div className="mt-0.5 pl-3.5 text-[9px] font-medium tracking-[0.22em] text-ink-dim max-sm:hidden">LIVE AIRSPACE</div>
+        <div className="mt-0.5 pl-3.5 text-[9px] font-medium tracking-[0.22em] text-ink-dim max-sm:hidden">{g.traffic === 'flights' ? 'LIVE AIRSPACE' : 'INDIAN RAILWAYS'}</div>
       </header>
 
       <div className="pointer-events-none absolute bottom-5 right-6 hidden select-none rounded-full border border-line bg-navy-950/60 px-3 py-1 font-mono text-[10px] tracking-wider text-ink-dim backdrop-blur-md sm:block">
@@ -101,6 +101,8 @@ export default function App() {
         rotating={g.rotating}
         onHome={g.home}
         onToggleRotate={() => g.setRotating(!g.rotating)}
+        traffic={g.traffic}
+        onToggleTraffic={() => g.setTraffic(g.traffic === 'flights' ? 'trains' : 'flights')}
       />
 
       {!loaderGone && (

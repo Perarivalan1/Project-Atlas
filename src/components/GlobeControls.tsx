@@ -1,10 +1,12 @@
-import { Home, Orbit } from 'lucide-react'
+import { Home, Orbit, Plane, TrainFront } from 'lucide-react'
 import type { ReactNode } from 'react'
 
 interface Props {
   rotating: boolean
   onHome: () => void
   onToggleRotate: () => void
+  traffic: 'flights' | 'trains'
+  onToggleTraffic: () => void
 }
 
 function Btn({
@@ -38,6 +40,9 @@ function Btn({
 export function GlobeControls(p: Props) {
   return (
     <div className="absolute bottom-[max(18px,env(safe-area-inset-bottom))] right-4 z-[6] flex flex-col gap-1 rounded-full border border-line bg-navy-950/70 p-1 shadow-[0_8px_28px_rgba(0,0,0,0.4)] backdrop-blur-xl sm:bottom-auto sm:right-5 sm:top-1/2 sm:-translate-y-1/2">
+      <Btn label={p.traffic === 'flights' ? 'Show India trains' : 'Show flights'} onClick={p.onToggleTraffic} active={p.traffic === 'trains'}>
+        {p.traffic === 'flights' ? <TrainFront size={14} strokeWidth={1.7} /> : <Plane size={14} strokeWidth={1.7} />}
+      </Btn>
       <Btn label="Reset view" onClick={p.onHome}>
         <Home size={14} strokeWidth={1.7} />
       </Btn>

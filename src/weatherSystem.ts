@@ -6,6 +6,8 @@ import type { Map as MapLibreMap, RasterSourceSpecification, RasterTileSource } 
 
 export interface WeatherSystem {
   setEnabled(on: boolean): void
+  /** Show the radar as it was at this time (ms); null returns to live. */
+  setTime(ms: number | null): void
   readonly isEnabled: boolean
   destroy(): void
 }
@@ -36,6 +38,7 @@ interface OpenMeteoCurrent {
 }
 
 interface OpenMeteoData {
+  utc_offset_seconds?: number
   current?: OpenMeteoCurrent
   hourly?: {
     time?: string[]
@@ -360,6 +363,18 @@ export function createWeatherSystem(map: MapLibreMap): WeatherSystem {
     const h = map.getContainer().clientHeight
     ctx.clearRect(0, 0, w, h)
 
+    // the chase view draws its own 3D weather: ground-projected circles would float in its sky
+    const chasing = Boolean(map.getLayer('atlas-hologram')) && !map.dragPan.isEnabled()
+    dock.hidden = chasing
+    if (map.getLayer(RADAR_LAYER)) {
+      const opacity = chasing ? 0 : 0.72
+      if (map.getPaintProperty(RADAR_LAYER, 'raster-opacity') !== opacity) map.setPaintProperty(RADAR_LAYER, 'raster-opacity', opacity)
+    }
+    if (chasing) {
+      raf = requestAnimationFrame(drawOverlay)
+      return
+    }
+
     // 1. Live soft cloud-cover & precipitation glow cells from real Open-Meteo grid
     if (showClouds && grid.length) {
       const zoom = map.getZoom()
@@ -493,7 +508,10 @@ export function createWeatherSystem(map: MapLibreMap): WeatherSystem {
         `https://api.open-meteo.com/v1/forecast?latitude=${lats.join(',')}&longitude=${lons.join(',')}` +
         `&current=temperature_2m,cloud_cover,precipitation,wind_speed_10m,wind_direction_10m`
       const res = await fetch(url, { signal: ctrl.signal })
-      if (!res.ok) return
+      if (!res.ok) {
+        lastGridKey = ''
+        return
+      }
       const raw = (await res.json()) as Array<{ latitude?: number; longitude?: number; current?: OpenMeteoCurrent }> | { current?: OpenMeteoCurrent }
       const list = Array.isArray(raw) ? raw : [raw]
       const next: GridPoint[] = []
@@ -519,7 +537,7 @@ export function createWeatherSystem(map: MapLibreMap): WeatherSystem {
       grid = next
       if (!particles.length) initParticles()
     } catch {
-      // ignore aborted or transient errors
+      if (!ctrl.signal.aborted) lastGridKey = '' // try again on the next move
     }
   }
 
@@ -561,7 +579,7 @@ export function createWeatherSystem(map: MapLibreMap): WeatherSystem {
     const hours = el('div', 'awx-hours')
     const hTimes = data.hourly?.time ?? []
     const nowMs = Date.now() - 30 * 60_000
-    let startIdx = hTimes.findIndex((t) => new Date(t).getTime() >= nowMs)
+    let startIdx = hTimes.findIndex((t) => Date.parse(`${t}Z`) - (data.utc_offset_seconds ?? 0) * 1000 >= nowMs)
     if (startIdx < 0) startIdx = 0
     for (let i = startIdx; i < Math.min(hTimes.length, startIdx + 12); i++) {
       const cell = el('div', 'awx-hr')
@@ -623,6 +641,7 @@ export function createWeatherSystem(map: MapLibreMap): WeatherSystem {
         `&forecast_days=5&timezone=auto`
       const res = await fetch(url, { signal: ctrl.signal })
       if (!res.ok) {
+        lastPointKey = ''
         liveBtn.textContent = 'Forecast'
         return
       }
@@ -630,7 +649,10 @@ export function createWeatherSystem(map: MapLibreMap): WeatherSystem {
       if (destroyed || !enabled) return
       renderForecast(lat, lon, data)
     } catch {
-      if (!ctrl.signal.aborted) liveBtn.textContent = 'Forecast'
+      if (!ctrl.signal.aborted) {
+        lastPointKey = ''
+        liveBtn.textContent = 'Forecast'
+      }
     }
   }
 
@@ -698,6 +720,15 @@ export function createWeatherSystem(map: MapLibreMap): WeatherSystem {
     get isEnabled() {
       return enabled
     },
+    setTime(ms: number | null) {
+      if (!enabled || !radarFrames.length) return
+      stopPlay()
+      let next = nowIdx
+      if (ms !== null) radarFrames.forEach((f, i) => { if (Math.abs(f.time - ms / 1000) < Math.abs(radarFrames[next].time - ms / 1000)) next = i })
+      if (next === frameIdx) return
+      frameIdx = next
+      applyRadar()
+    },
     setEnabled(on: boolean) {
       if (on === enabled) return
       enabled = on
@@ -727,6 +758,9 @@ export function createWeatherSystem(map: MapLibreMap): WeatherSystem {
         void loadRadar()
         lastGridKey = ''
         void loadWeatherGrid()
+        lastPointKey = ''
+        const centre = map.getCenter()
+        void fetchPointWeather(centre.lat, centre.lng)
       }, REFRESH_MS)
     },
     destroy() {

@@ -99,10 +99,12 @@ function loadNormalizedGlb(url: string): Promise<THREE.Group> {
           // Slightly lift matte dark parts and give a crisp aircraft skin sheen
           if (m.roughness > 0.85 && m.metalness < 0.1) m.roughness = 0.58
           if (m.metalness < 0.05) m.metalness = 0.08
-          if (m.map) {
-            m.map.anisotropy = 8
-            m.map.generateMipmaps = true
-            m.map.needsUpdate = true
+          // sharp textures at a slant: every texture the model uses, up to what the GPU allows
+          for (const tex of [m.map, m.normalMap, m.roughnessMap, m.metalnessMap, m.aoMap, m.emissiveMap]) {
+            if (!tex) continue
+            tex.anisotropy = 16
+            tex.generateMipmaps = true
+            tex.needsUpdate = true
           }
         }
       }

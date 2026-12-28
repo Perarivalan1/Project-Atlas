@@ -14,6 +14,7 @@ import { createDetailPanel, type DetailData, type DetailStat } from './flightDet
 import { RAD, bearingDeg, clampLat, crossTrackNm, distanceNm, formatDuration, wrapLon } from './flightGeo'
 import { createFlightHud, type Dot } from './flightHud'
 import { createWeatherSystem } from './weatherSystem'
+import { createReplay } from './replay'
 import { createSatelliteSystem } from './satelliteSystem'
 
 const API = '/api/flights'
@@ -419,7 +420,11 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   const detail = createDetailPanel(map.getContainer(), () => select(undefined))
   const immersive = createSkyView(map, () => immersiveFrame())
   let fleetList: FleetPlane[] = []
-  const fleet = createFleetView(map, () => fleetList)
+  const fleet = createFleetView(map, () => replay.planes(fleetList))
+  const replay = createReplay(map.getContainer(), (t) => {
+    weather.setTime(t)
+    map.triggerRepaint()
+  })
   const follow = createFollow2d(map, () => immersiveFrame())
   const dimBar = document.createElement('div')
   dimBar.style.cssText =
@@ -706,7 +711,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     const baseAlt = a.alt === 'ground' ? 0 : (a.alt ?? 0)
     const elapsedS = Math.min(60, Math.max(0, (now - a.reportedAt) / 1000))
     const liveAlt = a.alt === 'ground' ? 0 : Math.max(0, baseAlt + ((a.vr ?? 0) / 60) * elapsedS)
-    return {
+    return replay.frame({
       hex: a.hex,
       lat: pos[1],
       lon: pos[0],
@@ -719,7 +724,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       icaoType: info?.aircraft?.icaoType,
       airlineIcao: info?.route?.airline?.icao,
       callsign: a.callsign,
-    }
+    })
   }
 
   /** Counts low aircraft (on the ground or under 8,000 ft) near each airport for the traffic rings on the map. */
@@ -966,6 +971,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       if (a.hex === selected) continue // drawn as a marker, see markerLoop
       if (facing < minDot) continue
       if (dim === '3d' && enabled && (!at || distanceNm({ lat: at[1], lon: at[0] }, { lat: p[1], lon: p[0] }) <= NEAR_NM)) models.push({ hex: a.hex, lon: p[0], lat: p[1], altFt: typeof a.alt === 'number' ? a.alt : 0, headingDeg: a.track ?? 0, speedKt: stale || a.alt === 'ground' ? 0 : a.gs ?? 0 })
+      if (dim === '3d') continue // the 3D models are the only drawing, so no map symbols are built
       features.push({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: p },
@@ -981,6 +987,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     }
     shownCount = dim === '3d' ? models.length : features.length
     fleetList = models
+    replay.record(models)
     map.triggerRepaint()
     // Skip expensive GeoJSON worker updates while 3D models replace the 2D symbol layer
     if (dim !== '3d') src.setData({ type: 'FeatureCollection', features })
@@ -1450,6 +1457,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     airportPanel.destroy()
     detail.destroy()
     weather.destroy()
+    replay.destroy()
     satellites.destroy()
     hud.destroy()
     // The map may already have been destroyed by React cleanup

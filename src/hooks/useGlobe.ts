@@ -31,6 +31,8 @@ export function useGlobe() {
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const [error, setError] = useState('')
   const [rotating, setRotatingState] = useState(true)
+  const [traffic, setTraffic] = useState<'flights' | 'trains'>('flights')
+  const [mapLoaded, setMapLoaded] = useState(false)
   const [worldMode, setWorldModeState] = useState<'globe' | 'map'>('globe')
 
   const [view, setView] = useState<GlobeView>({
@@ -85,9 +87,7 @@ export function useGlobe() {
 
     mapRef.current = map
 
-    let removeFlights: (() => void) | undefined
-
-    // Enable terrain and initialize flights after the style loads.
+    // Enable terrain after the style loads; flights or trains are mounted by the effect below.
     map.on('load', () => {
       if (disposed) return
 
@@ -100,7 +100,7 @@ export function useGlobe() {
         console.error('[ATLAS] Terrain initialization failed:', err)
       }
 
-      removeFlights = addLiveFlights(map)
+      setMapLoaded(true)
     })
 
     map.on('style.load', () => {
@@ -161,7 +161,8 @@ export function useGlobe() {
         rotatingRef.current &&
         map.getZoom() < 4 &&
         !map.isMoving() &&
-        !map.getLayer('atlas-hologram') // a flight is selected
+        !map.getLayer('atlas-hologram') && // a flight is selected
+        !map.getLayer('atlas-train-hologram')
       ) {
         const center = map.getCenter()
 
@@ -184,12 +185,30 @@ export function useGlobe() {
       cancelAnimationFrame(raf)
       window.clearTimeout(viewTimer)
 
-      removeFlights?.()
-
+      setMapLoaded(false)
       map.remove()
       mapRef.current = null
     }
   }, [setRotating])
+
+  // Only one kind of traffic is on the map at a time. Declared after the map effect, so on unmount
+  // the map is already removed (both cleanups allow for that).
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !mapLoaded) return
+    if (traffic === 'flights') return addLiveFlights(map)
+    let remove: (() => void) | undefined
+    let cancelled = false
+    void import('../trains/trains').then(({ addTrains }) => {
+      if (cancelled) return
+      setRotating(false)
+      remove = addTrains(map)
+    })
+    return () => {
+      cancelled = true
+      remove?.()
+    }
+  }, [traffic, mapLoaded, setRotating])
 
   const home = useCallback(() => {
     mapRef.current?.flyTo({
@@ -212,5 +231,7 @@ export function useGlobe() {
     worldMode,
     setWorldMode,
     home,
+    traffic,
+    setTraffic,
   }
 }

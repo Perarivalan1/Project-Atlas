@@ -3,7 +3,7 @@ import * as THREE from 'three'
 import { acquireRenderer, drawScene, options, releaseRenderer } from './engine3d'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { type CustomLayerInterface, type Map as MapLibreMap } from 'maplibre-gl'
-import { colour, createAirliner, createAltitudeLegend, modelMatrix } from './flightSky'
+import { colour, createAirliner, createAltitudeLegend, modelMatrix, modelMatrixInto } from './flightSky'
 import { loadFleetGeometries } from './flightModel'
 
 export interface FleetPlane {
@@ -18,8 +18,8 @@ export interface FleetPlane {
 const LAYER = 'atlas-fleet'
 const MAX = window.matchMedia('(pointer: coarse)').matches ? 1500 : 4000 // fewer on phones
 const PHONE = window.matchMedia('(pointer: coarse)').matches
-const DETAIL_MAX = PHONE ? 15 : 40 // nearest to the view centre, when zoomed in
-const MID_MAX = PHONE ? 50 : 120
+const DETAIL_MAX = PHONE ? 8 : 24 // nearest to the view centre, when zoomed in
+const MID_MAX = PHONE ? 40 : 90
 const GLIDE_MAX_S = 10
 /** Real length (about 40 m) once that is visible; further out, a small symbol that shrinks with the globe. */
 const sizePx = (zoom: number, metresPerPx: number) => Math.max(Math.min(22, Math.max(7, 7 + (zoom - 3) * 1.7)), 40 / metresPerPx)
@@ -130,7 +130,15 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
   let renderer: THREE.WebGLRenderer | undefined
   let builtFor: FleetPlane[] | undefined
   let builtView = ''
-  let placed: Array<{ hex: string; at: THREE.Vector3; vel: THREE.Vector3; size: number }> = []
+  // where each aircraft is, as flat arrays (no per-aircraft objects, so rebuilding the list makes no garbage)
+  let placedHex: string[] = []
+  let placedAt = new Float64Array(MAX * 3)
+  let placedVel = new Float64Array(MAX * 3)
+  let placedPx = new Float32Array(MAX)
+  let placedCount = 0
+  const scratchHere = new THREE.Matrix4()
+  const scratchNext = new THREE.Matrix4()
+  const scratchVel = new THREE.Vector3()
   let listAt = 0
   let moving = false
 
@@ -138,7 +146,8 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
     const c = map.getCenter()
     origin.setFromMatrixPosition(modelMatrix(c.lng, c.lat, 0, globe))
     low.count = mid.count = detail.count = 0
-    placed = []
+    placedCount = 0
+    placedHex = []
     moving = false
     const { clientWidth, clientHeight } = map.getCanvas()
     // nearest the view centre first, so they get the best models
@@ -163,7 +172,7 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
       const floorPx = 40075016 * Math.cos((p.lat * Math.PI) / 180) / (512 * 2 ** zoom)
       const clearance = (sizePx(zoom, floorPx) * floorPx) / 9 // centre of the model to its wheels
       const height = ground + clearance + Math.max(0, p.altFt * 0.3048 - trueGround) * lift
-      const here = modelMatrix(p.lon, p.lat, height, globe)
+      const here = modelMatrixInto(scratchHere, p.lon, p.lat, height, globe)
       // the flat projection stretches with latitude, the globe does not
       const stretch = globe ? Math.cos((c.lat * Math.PI) / 180) : Math.cos((p.lat * Math.PI) / 180)
       const metresPerPx = (40075016 * stretch) / (512 * 2 ** zoom)
@@ -178,7 +187,7 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
       const shade = colour(p.altFt)
       mesh.setColorAt(slot, scratchTint.copy(whiteTint).lerp(shade, 0.52))
       scratchA.setFromMatrixPosition(here).sub(origin)
-      scratchB.setFromMatrixPosition(modelMatrix(p.lon, p.lat, ground, globe)).sub(origin)
+      scratchB.setFromMatrixPosition(modelMatrixInto(scratchNext, p.lon, p.lat, ground, globe)).sub(origin)
       linePos.setXYZ(i * 2, scratchA.x, scratchA.y, scratchA.z)
       linePos.setXYZ(i * 2 + 1, scratchB.x, scratchB.y, scratchB.z)
       lineCol.setXYZ(i * 2, shade.r, shade.g, shade.b)
@@ -186,18 +195,27 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
       // where it will be in 10 s, as a velocity in scene units
       const metres = p.speedKt * 5.14444
       const h = (p.headingDeg * Math.PI) / 180
-      const next = modelMatrix(
+      const next = modelMatrixInto(
+        scratchNext,
         p.lon + (metres * Math.sin(h)) / (111320 * Math.max(0.05, Math.cos((p.lat * Math.PI) / 180))),
         p.lat + (metres * Math.cos(h)) / 111320,
         height,
         globe,
       )
-      const vel = new THREE.Vector3().setFromMatrixPosition(next).sub(origin).sub(scratchA).divideScalar(10)
+      const vel = scratchVel.setFromMatrixPosition(next).sub(origin).sub(scratchA).divideScalar(10)
       ;(mesh.geometry.getAttribute('aVel') as THREE.BufferAttribute).setXYZ(slot, vel.x, vel.y, vel.z)
       lineVel.setXYZ(i * 2, vel.x, vel.y, vel.z)
       lineVel.setXYZ(i * 2 + 1, vel.x, vel.y, vel.z)
       moving ||= p.speedKt > 0
-      placed.push({ hex: p.hex, at: scratchA.clone(), vel, size: px })
+      const k = placedCount++
+      placedHex.push(p.hex)
+      placedAt[k * 3] = scratchA.x
+      placedAt[k * 3 + 1] = scratchA.y
+      placedAt[k * 3 + 2] = scratchA.z
+      placedVel[k * 3] = vel.x
+      placedVel[k * 3 + 1] = vel.y
+      placedVel[k * 3 + 2] = vel.z
+      placedPx[k] = px
     }
     for (const mesh of [low, mid, detail]) {
       mesh.instanceMatrix.needsUpdate = true
@@ -222,7 +240,7 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
     render(_gl, args) {
       const list = getPlanes()
       legend.hidden = !list.length || !map.dragPan.isEnabled() || map.getContainer().clientWidth <= 600 // the locked view has its own legend
-      if (!renderer || !list.length) return void (placed = [])
+      if (!renderer || !list.length) return void (placedCount = 0)
       const zoom = map.getZoom()
       const globe = args.defaultProjectionData.projectionTransition > 0.5
       // only reposition when the aircraft or the scale change, not on every frame
@@ -257,12 +275,13 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
       const globe = builtView.endsWith('true')
       let best: string | undefined
       let nearest = Infinity
-      for (const { hex, at: from, vel, size } of placed) {
-        const at = from.clone().addScaledVector(vel, uT.value)
-        if (globe && scratchHit.copy(at).add(origin).dot(scratchEye) < 0.2) continue // far side
-        scratchHit.copy(at).applyMatrix4(camera.projectionMatrix)
+      for (let k = 0; k < placedCount; k++) {
+        const t = uT.value
+        scratchB.set(placedAt[k * 3] + placedVel[k * 3] * t, placedAt[k * 3 + 1] + placedVel[k * 3 + 1] * t, placedAt[k * 3 + 2] + placedVel[k * 3 + 2] * t)
+        if (globe && scratchHit.copy(scratchB).add(origin).dot(scratchEye) < 0.2) continue // far side
+        scratchHit.copy(scratchB).applyMatrix4(camera.projectionMatrix)
         const d = Math.hypot(((scratchHit.x + 1) / 2) * w - point.x, ((1 - scratchHit.y) / 2) * h - point.y)
-        if (d < Math.max(18, size / 2) && d < nearest) [best, nearest] = [hex, d]
+        if (d < Math.max(18, placedPx[k] / 2) && d < nearest) [best, nearest] = [placedHex[k], d]
       }
       return best
     },

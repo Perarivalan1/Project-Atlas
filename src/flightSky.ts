@@ -4,6 +4,7 @@ import { acquireRenderer, drawScene, options, releaseRenderer } from './engine3d
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { MercatorCoordinate, type CustomLayerInterface, type Map as MapLibreMap } from 'maplibre-gl'
 import { loadAircraftModelFor } from './flightModel'
+import { createStormFx } from './stormFx'
 
 export interface SkyFrame {
   hex: string
@@ -24,7 +25,6 @@ export interface SkyFrame {
 export function createAirliner() {
   // A white airliner with a soft hologram finish. Lighting is baked into the shader, so no scene lights are needed.
   const fill = new THREE.ShaderMaterial({
-    transparent: true,
     side: THREE.DoubleSide,
     uniforms: { time: { value: 0 } },
     vertexShader: `varying vec3 vN; varying vec3 vP;
@@ -36,7 +36,7 @@ export function createAirliner() {
         vec3 c = mix(vec3(0.46, 0.53, 0.62), vec3(0.9, 0.93, 0.96), n.y * 0.5 + 0.5) + sun * 0.12;
         c += vec3(0.02, 0.06, 0.09) * pow(1.0 - abs(n.y), 3.0); // cool rim on the flanks
         c *= 0.975 + 0.025 * sin(vP.z * 14.0 - time * 2.0);
-        gl_FragColor = vec4(c, 0.95);
+        gl_FragColor = vec4(c, 1.0);
       }`,
   })
   const wire = new THREE.LineBasicMaterial({ color: 0xbfe9ff, transparent: true, opacity: 0.28 })
@@ -138,18 +138,32 @@ const EARTH_M = 6371008.8
 
 /** Places a model given in metres (x east, y up, z south) on the map. Uses only public MapLibre API. */
 export function modelMatrix(lon: number, lat: number, alt: number, globe: boolean) {
+  return modelMatrixInto(new THREE.Matrix4(), lon, lat, alt, globe)
+}
+
+/** Same as modelMatrix, but writes into an existing matrix, so thousands of aircraft cost no garbage. */
+export function modelMatrixInto(out: THREE.Matrix4, lon: number, lat: number, alt: number, globe: boolean) {
   if (!globe) {
     const c = MercatorCoordinate.fromLngLat([lon, lat], alt)
     const s = c.meterInMercatorCoordinateUnits()
-    return new THREE.Matrix4().set(s, 0, 0, c.x, 0, 0, s, c.y, 0, s, 0, c.z ?? 0, 0, 0, 0, 1)
+    return out.set(s, 0, 0, c.x, 0, 0, s, c.y, 0, s, 0, c.z ?? 0, 0, 0, 0, 1)
   }
-  // MapLibre's globe is a unit sphere with y through the north pole
-  return new THREE.Matrix4()
-    .makeRotationY((lon * Math.PI) / 180)
-    .multiply(new THREE.Matrix4().makeRotationX((-lat * Math.PI) / 180))
-    .multiply(new THREE.Matrix4().makeTranslation(0, 0, 1 + alt / EARTH_M))
-    .multiply(new THREE.Matrix4().makeRotationX(Math.PI / 2))
-    .scale(new THREE.Vector3(1 / EARTH_M, 1 / EARTH_M, 1 / EARTH_M))
+  // MapLibre's globe is a unit sphere with y through the north pole.
+  // This is RotY(lon) * RotX(-lat) * T(0, 0, 1 + alt / R) * RotX(90°) * scale(1 / R), written out.
+  const l = (lon * Math.PI) / 180
+  const p = (lat * Math.PI) / 180
+  const cl = Math.cos(l)
+  const sl = Math.sin(l)
+  const cp = Math.cos(p)
+  const sp = Math.sin(p)
+  const r = 1 + alt / EARTH_M
+  const k = 1 / EARTH_M
+  return out.set(
+    cl * k, sl * cp * k, sp * sl * k, sl * cp * r,
+    0, sp * k, -cp * k, sp * r,
+    -sl * k, cl * cp * k, sp * cl * k, cl * cp * r,
+    0, 0, 0, 1,
+  )
 }
 
 export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null) {
@@ -221,6 +235,8 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
   const earth = new THREE.Mesh(new THREE.SphereGeometry(0.999, 64, 48), new THREE.MeshBasicMaterial({ colorWrite: false }))
   earth.renderOrder = -1
   scene.add(earth, wall, tailWall, path, tail, pathCore, tailCore, plane)
+  const storm = createStormFx(map)
+  scene.add(storm.group)
   // ---- camera state ----
   const FLY_MS = 2400
   // zoom steps in from the framing that shows the whole height, with the aircraft's size in pixels
@@ -228,10 +244,20 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
   let level = 0
   let boost = 3
   let shipPx = 56
-  let magnify = 1 // camera zoom: the ground and the aircraft scale together
+  // Zoom for the aircraft only: it grows or shrinks in place, while the ground, the path and the camera stay as they are
+  let planeScale = 1
+  let planeShown = 1 // eased towards planeScale so zooming is smooth
+  const PLANE_MIN = 0.6
+  const PLANE_MAX = 9
   const maxZoom = map.getMaxZoom()
+  let readout: HTMLElement | undefined
+  const showScale = () => {
+    if (readout) readout.textContent = `${planeScale.toFixed(planeScale < 10 ? 1 : 0)}×`
+  }
   const zoomModel = (factor: number) => {
-    magnify = Math.max(0.25, Math.min(5.6, magnify * factor))
+    planeScale = Math.max(PLANE_MIN, Math.min(PLANE_MAX, planeScale * factor))
+    showScale()
+    map.triggerRepaint()
   }
   let active = false
   let full = false // showing the whole path instead of flying with the aircraft
@@ -379,7 +405,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
       globe = args.defaultProjectionData.projectionTransition > 0.5
       const altFt = full ? f.altFt : cam.alt / 0.3048
             const metresPerPx = (40075016 * Math.cos((f.lat * Math.PI) / 180)) / (512 * 2 ** zoom)
-      const size = (Math.max(full ? 16 : shipPx * magnify * (mobile() ? 0.7 : 1), 40 / metresPerPx) * metresPerPx) / 9
+      const size = (Math.max(full ? 16 : shipPx * planeShown * (mobile() ? 0.7 : 1), 40 / metresPerPx) * metresPerPx) / 9
       const groundM = map.queryTerrainElevation([f.lon, f.lat]) ?? 0 // 0 while terrain is off
       const hereM = Math.max(Math.max(0, altFt) * 0.3048 * exaggerate, groundM + size)
       const here = model(f.lon, f.lat, hereM)
@@ -394,29 +420,35 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
       }
       let end = f.trail.length
       while (end > 0 && ahead(f.trail[end - 1])) end--
-      const flown = f.trail.slice(0, end)
       const key = `${f.trailKey}:${end}:${exaggerate}:${globe}`
       if (key !== built) {
         built = key
         origin.setFromMatrixPosition(here)
-        build(path, wall, pathCore, flown, true)
+        build(path, wall, pathCore, f.trail.slice(0, end), true) // copied only when the path really changed
       }
       uWidth.value = width
       const frame = model(f.lon, f.lat, 0)
       for (const { light, local } of rig) light.position.copy(local).transformDirection(frame)
-      const last = flown[flown.length - 1]
+      const last = end > 0 ? f.trail[end - 1] : undefined
       const moved = `${built}:${f.lon.toFixed(5)}:${f.lat.toFixed(5)}:${Math.round(hereM)}`
       if (moved !== tailKey) {
         tailKey = moved
         build(tail, tailWall, tailCore, last ? [last, [f.lon, f.lat, hereM / 0.3048 / exaggerate]] : [], false)
       }
       const heading = full ? f.headingDeg : cam.heading
+      storm.update({
+        show: !full, lat: f.lat, lon: f.lon, altM: Math.max(0, altFt) * 0.3048, headingDeg: heading, gsKt: f.gsKt,
+        cameraM: 1.5 * map.getContainer().clientHeight * metresPerPx,
+        origin,
+        place: new THREE.Matrix4().makeTranslation(-origin.x, -origin.y, -origin.z).multiply(here),
+      })
+      hemi.intensity = 1.75 + storm.flash * 4
       plane.matrix
         .makeTranslation(-origin.x, -origin.y, -origin.z)
         .multiply(here)
         .multiply(new THREE.Matrix4().makeRotationY((-heading * Math.PI) / 180))
-        .multiply(new THREE.Matrix4().makeRotationX(att.pitch))
-        .multiply(new THREE.Matrix4().makeRotationZ(-att.bank))
+        .multiply(new THREE.Matrix4().makeRotationX(att.pitch + storm.shake.pitch))
+        .multiply(new THREE.Matrix4().makeRotationZ(-att.bank - storm.shake.roll))
         .scale(new THREE.Vector3(size, size, size))
       plane.matrixWorldNeedsUpdate = true
       const ground = model(f.lon, f.lat, 0)
@@ -431,6 +463,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
       earth.position.copy(origin).negate()
       earth.visible = globe
       if (!usingCustomModel) fill.uniforms.time.value = performance.now() / 1000
+      storm.prerender(renderer, args.defaultProjectionData.mainMatrix as unknown as number[])
       drawScene(renderer, map, args, origin, scene, camera)
     },
   }
@@ -467,7 +500,14 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
     views.append(b)
     return b
   })
-  for (const [text, label, factor] of [['−', 'Zoom out', 1 / 1.4], ['+', 'Zoom in', 1.4]] as const) {
+  for (const [text, label, factor] of [['−', 'Make the aircraft smaller', 1 / 1.35], ['+', 'Make the aircraft bigger', 1.35]] as const) {
+    if (factor > 1) {
+      readout = document.createElement('span')
+      readout.style.cssText = 'align-self:center;min-width:34px;text-align:center;font:600 10.5px "JetBrains Mono",ui-monospace,monospace;color:#7dd3fc;font-variant-numeric:tabular-nums'
+      readout.title = 'Aircraft zoom'
+      views.append(readout)
+      showScale()
+    }
     const b = document.createElement('button')
     b.type = 'button'
     b.textContent = text
@@ -616,7 +656,8 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
     const e = t * t * (3 - 2 * t)
     boost += (LEVELS[level].boost - boost) * ease(4.5)
     shipPx += (LEVELS[level].px - shipPx) * ease(4.5)
-    cam.zoom = fly.zoom + (Math.min(16, lockZoom(cam.alt, f.lat) + boost) + Math.log2(magnify) - fly.zoom) * e - fly.dip * Math.sin(Math.PI * t)
+    planeShown += (planeScale - planeShown) * ease(9)
+    cam.zoom = fly.zoom + (Math.min(16, lockZoom(cam.alt, f.lat) + boost) - fly.zoom) * e - fly.dip * Math.sin(Math.PI * t)
     cam.pitch = t < 1 ? fly.pitch + (tilt - fly.pitch) * e : cam.pitch + (tilt - cam.pitch) * ease(14)
     cam.alt += (f.altFt * 0.3048 - cam.alt) * ease(5) // smoothly follow live altitude changes
     const turnBy = ((((f.headingDeg - cam.heading) % 360) + 540) % 360) - 180
@@ -654,8 +695,8 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
       center: [f.lon + fly.dLon * off, f.lat + fly.dLat * off],
       elevation: flat ? cam.alt * e : 0,
       zoom: cam.zoom,
-      pitch: cam.pitch,
-      bearing: cam.heading + look + fly.bearing * (1 - e),
+      pitch: cam.pitch + storm.shake.pitch * 14,
+      bearing: cam.heading + look + fly.bearing * (1 - e) + storm.shake.yaw * 25,
       padding: padding(),
     })
   }
@@ -667,6 +708,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
     pointers.clear()
     legend.remove()
     views.remove()
+    storm.hide()
     gestures(true)
   }
 
@@ -694,7 +736,8 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
       if (!map.getLayer(LAYER)) map.addLayer(layer)
       release()
       active = true
-      magnify = 1
+      planeScale = planeShown = 1
+      showScale()
       full = true // so that chase() takes the aircraft's height as it is
       built = tailKey = ''
       map.getContainer().append(legend, views)
@@ -726,6 +769,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
       window.removeEventListener('pointerup', up)
       window.removeEventListener('pointercancel', up)
       if (map.style && map.getLayer(LAYER)) map.removeLayer(LAYER)
+      storm.dispose()
       scene.traverse((o) => {
         if (usingCustomModel && o === plane) return
         if (usingCustomModel && plane.getObjectById(o.id)) return
