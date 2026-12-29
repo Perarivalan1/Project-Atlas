@@ -620,6 +620,8 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     const view = weatherView()
     return {
       code: ap.iata || ap.icao,
+      lat: ap.lat,
+      lon: ap.lon,
       name: ap.name,
       place: [ap.city, country].filter(Boolean).join(', '),
       facts,

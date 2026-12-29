@@ -1,11 +1,13 @@
 
 import { createServer } from 'node:http'
 import { createFlightsHandler, readConfig } from './flightsApi.ts'
+import { createCamsHandler } from './camsApi.ts'
 import { createTrainsHandler } from './trainsApi.ts'
 
 const config = readConfig(process.env, process.cwd())
 const flightsHandler = createFlightsHandler(config)
 const trainsHandler = createTrainsHandler(process.env)
+const camsHandler = createCamsHandler(process.env)
 
 const PORT = Number(process.env.PORT) || 10000
 
@@ -16,6 +18,11 @@ const server = createServer((req, res) => {
   if (pathname === '/healthz') {
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ status: 'ok', service: 'ATLAS flights API' }))
+    return
+  }
+
+  if (pathname === '/api/cams') {
+    void camsHandler(req, res)
     return
   }
 

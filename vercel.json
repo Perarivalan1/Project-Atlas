@@ -3,6 +3,10 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "rewrites": [
     {
+      "source": "/api/cams",
+      "destination": "https://project-atlas-9dms.onrender.com/api/cams"
+    },
+    {
       "source": "/api/flights/:path*",
       "destination": "https://project-atlas-9dms.onrender.com/api/flights/:path*"
     },

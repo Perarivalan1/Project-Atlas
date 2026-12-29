@@ -2,6 +2,7 @@
 // its reported delay and position when the server has a RailRadar key. Trains run on the track lines in tracks.json.
 import type { FeatureCollection } from 'geojson'
 import { Marker, Popup, type GeoJSONSource, type Map as MapLibreMap, type MapMouseEvent } from 'maplibre-gl'
+import { cameraSection } from '../cameras'
 import { createStationLayer } from './stations'
 import { createTrainHologram, stockFor, type Stock } from './hologram'
 import {
@@ -29,7 +30,8 @@ const CSS = `
 .atr button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .atr-search{left:22px;top:64px;width:min(280px,calc(100vw - 100px));border-radius:14px}
 .atr-search input{box-sizing:border-box;width:100%;padding:9px 12px;font:inherit;font-size:13px;color:inherit;background:none;border:0;outline:0}
-.atr-list{max-height:260px;overflow:auto}
+.atr-list{max-height:min(460px,55vh);overflow:auto}
+.atr-cams{padding:0 12px}
 .atr .atr-row{display:block;width:100%;text-align:left;padding:7px 12px;border-top:1px solid rgba(255,255,255,.06)}
 .atr .atr-row:hover{background:rgba(56,189,248,.12)}
 .atr-dim{left:50%;top:max(16px,env(safe-area-inset-top));transform:translateX(-50%);display:flex;gap:2px;padding:3px;border-radius:99px}
@@ -529,6 +531,9 @@ export function addTrains(map: MapLibreMap): () => void {
     })
     due.sort((a, b) => a.wait - b.wait)
     list.replaceChildren(el('div', 'atr-row', `${name} (${code}) · next 3 hours, scheduled`))
+    const cams = el('div', 'atr-cams')
+    cams.append(cameraSection(`${name} railway station`, lat, lon))
+    list.append(cams)
     for (const d of due.slice(0, 40)) {
       const eta = d.wait < 1 ? 'now' : `in ${Math.round(d.wait)} min`
       const b = el('button', 'atr-row', `${clockText(d.at % 1440)}  ${data!.trains[d.train][0]} ${data!.trains[d.train][1]} · ${eta}`)
@@ -629,7 +634,8 @@ export function addTrains(map: MapLibreMap): () => void {
     .catch((e: unknown) => {
       if (!stopped) status.textContent = `Could not load the timetable (${e instanceof Error ? e.message : 'error'})`
     })
-  if (map.getZoom() < 3.5) map.flyTo({ center: [80, 22], zoom: 4.2, pitch: 0, duration: 1400 })
+  // open on the whole country, so every major station is visible as soon as trains are switched on
+  map.flyTo({ center: [80, 22], zoom: 4.2, pitch: 0, bearing: 0, duration: 1400 })
   loop()
 
   return () => {

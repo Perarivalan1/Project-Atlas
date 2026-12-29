@@ -31,6 +31,8 @@ export interface BoardRow {
 }
 
 export interface AirportCardData {
+  lat: number
+  lon: number
   code: string
   name: string
   place: string
@@ -47,6 +49,8 @@ export interface AirportPanel {
   render(d: AirportCardData | null): void
   destroy(): void
 }
+
+import { cameraSection } from '../cameras'
 
 const CSS = `
 .aap{position:absolute;z-index:8;right:18px;top:18px;width:min(352px,calc(100% - 36px));max-height:calc(100% - 36px);overflow:auto;
@@ -179,7 +183,10 @@ export function createAirportPanel(container: HTMLElement, onClose: () => void, 
   })
   const pane = el('div', 'aap-pane')
   const foot = el('div', 'aap-foot')
-  panel.append(head, wx, counts, tabs, pane, foot)
+  const cams = el('div', 'aap-pane')
+  cams.style.paddingTop = '2px'
+  let camsFor = ''
+  panel.append(head, cams, wx, counts, tabs, pane, foot)
   container.append(panel)
 
   let last: AirportCardData | null = null
@@ -294,10 +301,16 @@ export function createAirportPanel(container: HTMLElement, onClose: () => void, 
       last = d
       panel.hidden = d === null
       if (!d) {
-        keys.wx = keys.pane = ''
+        keys.wx = keys.pane = camsFor = ''
+        cams.replaceChildren() // drops any playing camera
         return
       }
       code.textContent = d.code
+      // the card re-renders often: rebuild the cameras only when the airport changes
+      if (camsFor !== d.code) {
+        camsFor = d.code
+        cams.replaceChildren(cameraSection(`${d.name} airport`, d.lat, d.lon))
+      }
       name.textContent = d.name
       place.textContent = d.place
       place.hidden = !d.place

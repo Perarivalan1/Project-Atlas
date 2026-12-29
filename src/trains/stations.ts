@@ -5,8 +5,8 @@ import type { TrainData } from './sim'
 const SRC = 'train-stations'
 /** [rank, first zoom shown, minimum scheduled halts] */
 const TIERS: Array<[rank: number, zoom: number, halts: number]> = [
-  [0, 3.5, 300],
-  [1, 6, 100],
+  [0, 3, 300], // major stations: all dots show as soon as India is in view
+  [1, 3, 100],
   [2, 8, 25],
   [3, 10, 0],
 ]
