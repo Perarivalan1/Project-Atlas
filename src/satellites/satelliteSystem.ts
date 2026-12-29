@@ -284,6 +284,7 @@ export function createSatelliteSystem(map: MapLibreMap): SatelliteSystem {
   let enabled = false
   let destroyed = false
   let loaded = false
+  let repaintTimer: number | undefined
   let filter: 'all' | SatCat = 'all'
   let sats: SatRecord[] = []
   let selectedId: number | undefined
@@ -392,7 +393,7 @@ export function createSatelliteSystem(map: MapLibreMap): SatelliteSystem {
       sats = next
       countEl.textContent = `${sats.length} live`
       map.triggerRepaint()
-    }
+    } else loaded = false // try again the next time the layer is switched on
   }
 
   function renderCard(sat: SatRecord, pos: SatPos) {
@@ -534,8 +535,11 @@ export function createSatelliteSystem(map: MapLibreMap): SatelliteSystem {
       earth.position.copy(origin).negate()
       drawScene(renderer, map, args, origin, scene, camera)
 
-      // Keep satellites orbiting continuously at 60 fps
-      map.triggerRepaint()
+      // orbits move slowly on screen: about 15 repaints a second is plenty when nothing else moves
+      repaintTimer ??= window.setTimeout(() => {
+        repaintTimer = undefined
+        if (!destroyed) map.triggerRepaint()
+      }, 66)
     },
   }
 
@@ -586,6 +590,7 @@ export function createSatelliteSystem(map: MapLibreMap): SatelliteSystem {
     },
     destroy() {
       destroyed = true
+      window.clearTimeout(repaintTimer)
       map.off('click', onClick)
       if (map.style && map.getLayer(LAYER)) map.removeLayer(LAYER)
       satMesh.geometry.dispose()

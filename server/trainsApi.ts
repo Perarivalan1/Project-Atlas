@@ -1,8 +1,9 @@
 // Delay and last reported position for one selected train from RailRadar (optional). The key stays on the server.
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
-const CACHE_MS = 3 * 60_000 // each miss spends one request of the monthly quota
+const CACHE_MS = 5 * 60_000 // each miss spends one request of the monthly quota
 const MONTHLY_CAP = 480 // the free plan allows 500
+const DAILY_CAP = 40 // so one busy (or hostile) day cannot spend the whole month
 
 interface Report {
   isLive?: boolean
@@ -27,6 +28,8 @@ export function createTrainsHandler(env: Record<string, string | undefined>) {
   const key = env.RAILRADAR_API_KEY?.trim()
   const cache = new Map<string, { at: number; body: object }>()
   let month = ''
+  let day = ''
+  let usedToday = 0
   let used = 0 // resets if the server restarts; RailRadar enforces the real quota
 
   return async (req: IncomingMessage, res: ServerResponse) => {
@@ -48,8 +51,15 @@ export function createTrainsHandler(env: Record<string, string | undefined>) {
       month = thisMonth
       used = 0
     }
+    const today = new Date().toISOString().slice(0, 10)
+    if (today !== day) {
+      day = today
+      usedToday = 0
+    }
+    if (usedToday >= DAILY_CAP) return send(200, { available: false, reason: 'Live delay limit for today is reached.' })
     if (used >= MONTHLY_CAP) return send(200, { available: false, reason: 'Live delay quota for this month is used up.' })
     used++
+    usedToday++
 
     let body: object = { available: false, reason: 'No live report for this train right now.' }
     try {

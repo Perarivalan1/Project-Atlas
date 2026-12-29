@@ -22,8 +22,8 @@ export interface Line {
 
 export interface Run {
   train: number
-  /** how many days ago this run left its origin */
-  back: number
+  /** IST calendar day (days since 1970) on which this run left its origin. Stays valid across midnight. */
+  day: number
 }
 
 export interface State {
@@ -86,33 +86,28 @@ export function slice(l: Line, from: number, to: number): LngLat[] {
   return out
 }
 
-/** Minutes since 00:00 IST today, and today's weekday, whatever the viewer's time zone is. */
-export function istNow(ms: number) {
-  const d = new Date(ms + IST_MS)
-  return {
-    minute: d.getUTCHours() * 60 + d.getUTCMinutes() + (d.getUTCSeconds() + d.getUTCMilliseconds() / 1000) / 60,
-    weekday: d.getUTCDay(),
-    date: d.toISOString().slice(0, 10),
-  }
-}
-
-export function startDate(ms: number, back: number): string {
-  return new Date(ms + IST_MS - back * 86_400_000).toISOString().slice(0, 10)
-}
+/** Days since 1970-01-01 in IST, whatever the viewer's time zone is. */
+export const istDay = (ms: number) => Math.floor((ms + IST_MS) / 86_400_000)
+/** Minutes after 00:00 IST of `day`; more than 1440 on later days. */
+export const minuteOfRun = (ms: number, day: number) => (ms + IST_MS) / 60_000 - day * 1440
+/** 0 = Sunday. 1970-01-01 was a Thursday. */
+const weekdayOf = (day: number) => (((day + 4) % 7) + 7) % 7
+export const runsOn = (days: number, day: number) => (days & (1 << weekdayOf(day))) !== 0
+export const dayText = (day: number) => new Date(day * 86_400_000).toISOString().slice(0, 10)
 
 const firstDep = (times: number[]) => times[1]
 const lastArr = (times: number[]) => times[times.length - 2]
 
 /** Every run that is between its first departure and final arrival at `ms`. */
 export function activeRuns(data: TrainData, ms: number): Run[] {
-  const { minute, weekday } = istNow(ms)
+  const today = istDay(ms)
   const out: Run[] = []
   data.trains.forEach((t, i) => {
     const [, , , days, , times] = t
-    for (let back = 0; back * 1440 <= lastArr(times); back++) {
-      if (!(days & (1 << (((weekday - back) % 7) + 7) % 7))) continue
-      const m = minute + back * 1440
-      if (m >= firstDep(times) && m <= lastArr(times)) out.push({ train: i, back })
+    for (let day = today; (today - day) * 1440 <= lastArr(times); day--) {
+      if (!runsOn(days, day)) continue
+      const m = minuteOfRun(ms, day)
+      if (m >= firstDep(times) && m <= lastArr(times)) out.push({ train: i, day })
     }
   })
   return out
@@ -120,14 +115,13 @@ export function activeRuns(data: TrainData, ms: number): Run[] {
 
 /** The run of one train to show: the one under way (latest started), otherwise the next to leave. */
 export function runFor(data: TrainData, train: number, ms: number): Run | undefined {
-  const { minute, weekday } = istNow(ms)
+  const today = istDay(ms)
   const [, , , days, , times] = data.trains[train]
-  const runsOn = (back: number) => days & (1 << (((weekday - back) % 7) + 7) % 7)
-  for (let back = 0; back * 1440 <= lastArr(times); back++) {
-    const m = minute + back * 1440
-    if (runsOn(back) && m >= firstDep(times) && m <= lastArr(times)) return { train, back }
+  for (let day = today; (today - day) * 1440 <= lastArr(times); day--) {
+    const m = minuteOfRun(ms, day)
+    if (runsOn(days, day) && m >= firstDep(times) && m <= lastArr(times)) return { train, day }
   }
-  for (let back = 0; back >= -7; back--) if (runsOn(back) && minute + back * 1440 < firstDep(times)) return { train, back }
+  for (let day = today; day <= today + 7; day++) if (runsOn(days, day) && minuteOfRun(ms, day) < firstDep(times)) return { train, day }
   return undefined
 }
 
@@ -219,6 +213,24 @@ export function stateFromKm(stopKm: number[], km: number, atStation: boolean, sp
   return { leg, f, halted: phase !== 'running', speedKmh: atStation ? 0 : speedKmh, prevStop: prev, nextStop: Math.min(prev + 1, stops - 1), phase }
 }
 
+/** The timetable minute at which a run reaches `km`: the inverse of stateAt. */
+export function minuteAtKm(times: number[], stopKm: number[], km: number): number {
+  let leg = 0
+  while (leg < stopKm.length - 2 && stopKm[leg + 1] <= km) leg++
+  const dep = times[2 * leg + 1]
+  const arr = times[2 * leg + 2]
+  const span = stopKm[leg + 1] - stopKm[leg]
+  const target = span > 0 ? Math.max(0, Math.min(1, (km - stopKm[leg]) / span)) : 1
+  let lo = 0
+  let hi = arr - dep
+  for (let i = 0; i < 30; i++) {
+    const mid = (lo + hi) / 2
+    if (profile(mid, arr - dep).f < target) lo = mid
+    else hi = mid
+  }
+  return dep + hi
+}
+
 export function makeGeometry(data: TrainData) {
   const cache = new Map<number, Line>()
   const segment = (id: number): Line => {
@@ -234,7 +246,7 @@ export function makeGeometry(data: TrainData) {
   /** Where a run is, `delayMin` behind its timetable. */
   const locate = (run: Run, ms: number, delayMin = 0) => {
     const t = data.trains[run.train]
-    const minute = istNow(ms).minute + run.back * 1440 - delayMin
+    const minute = minuteOfRun(ms, run.day) - delayMin
     const s = stateAt(t[5], minute, (leg) => lengthKm(segment(t[4][leg])))
     const line = segment(t[4][s.leg])
     return { state: s, ...pointAt(line, s.f * lengthKm(line)) }

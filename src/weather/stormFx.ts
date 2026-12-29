@@ -195,7 +195,7 @@ export function createStormFx(map: MapLibreMap) {
     hide,
     /** Call before drawing the scene. */
     prerender(r: THREE.WebGLRenderer, mainMatrix: ArrayLike<number>) {
-      if (!group.visible) return
+      if (!group.visible || !volume.quad.visible) return
       const m = new THREE.Matrix4().fromArray(mainMatrix as number[]).multiply(placed)
       volume.render(r, m, map.getCanvas().width, map.getCanvas().height)
     },
@@ -233,6 +233,7 @@ export function createStormFx(map: MapLibreMap) {
       const inside = thickness
       const u3 = volume.uniforms
       u3.cover.value.set(cover[0], cover[1], cover[2], cover[3])
+      volume.quad.visible = Math.max(...cover) > 0.02 // clear sky: skip the ray-march
       u3.alt.value = s.altM
       u3.time.value = now / 1000
       u3.drift.value.x += ve * dt * 3

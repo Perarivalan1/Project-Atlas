@@ -2,10 +2,11 @@
 // its reported delay and position when the server has a RailRadar key. Trains run on the track lines in tracks.json.
 import type { FeatureCollection } from 'geojson'
 import { Marker, Popup, type GeoJSONSource, type Map as MapLibreMap, type MapMouseEvent } from 'maplibre-gl'
+import { createStationLayer } from './stations'
 import { createTrainHologram, stockFor, type Stock } from './hologram'
 import {
-  activeRuns, clockText, istNow, joinHops, lengthKm, makeGeometry, makeLine, pointAt, runFor, slice, startDate,
-  reportedKm, stateAt, stateFromKm,
+  activeRuns, clockText, dayText, istDay, joinHops, lengthKm, makeGeometry, makeLine, minuteAtKm, minuteOfRun, pointAt,
+  reportedKm, runFor, runsOn, slice, stateAt, stateFromKm,
   type Line, type LngLat, type Report, type Run, type State, type TrainData,
 } from './sim'
 
@@ -45,6 +46,9 @@ const CSS = `
 .atr-grid span{display:block;font-size:9.5px;letter-spacing:.1em;text-transform:uppercase;color:#64748b}
 .atr-grid b{font:600 13px "JetBrains Mono",ui-monospace,monospace}
 .atr-card .atr-action{margin-top:12px;border:1px solid rgba(127,227,245,.4);border-radius:99px;padding:6px 14px}
+.atr-bar{margin-top:12px;height:3px;border-radius:9px;background:rgba(255,255,255,.1);overflow:hidden}
+.atr-bar i{display:block;height:100%;background:#38bdf8}
+.atr-station{font:600 11px "Inter",system-ui,sans-serif;color:#e2e8f0;text-shadow:0 0 3px #020a14,0 0 3px #020a14;cursor:pointer;white-space:nowrap}
 .atr-stops{margin-top:12px;border-top:1px solid rgba(255,255,255,.08)}
 .atr-stop{display:grid;grid-template-columns:1fr auto;gap:8px;padding:5px 0;border-bottom:1px solid rgba(255,255,255,.04)}
 .atr-stop.done{color:#64748b}
@@ -65,7 +69,7 @@ interface Live {
 }
 
 const REPORT_MAX_AGE_MS = 10 * 60_000
-const LIVE_REFRESH_MS = 3 * 60_000
+const LIVE_REFRESH_MS = 5 * 60_000
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = ''): HTMLElementTagNameMap[K] {
   const e = document.createElement(tag)
@@ -118,6 +122,9 @@ export function addTrains(map: MapLibreMap): () => void {
     live?: Live
     liveNote?: string
     showStops: boolean
+    /** eased km shown on the map, so a new report does not make the train leap */
+    shownKm?: number
+    shownAt?: number
   }
   let sel: Selection | undefined
 
@@ -183,23 +190,53 @@ export function addTrains(map: MapLibreMap): () => void {
   const station = (train: number, stop: number) => data!.stations[geo.stopStation(train, stop)]
 
   // ---- positions ----
-  const minuteOf = (s: Selection) => istNow(Date.now()).minute + s.run.back * 1440 - (s.live?.delayMin ?? 0)
-  const timetabled = (s: Selection) => stateAt(data!.trains[s.run.train][5], minuteOf(s), (leg) => s.stopKm[leg + 1] - s.stopKm[leg])
+  const timesOf = (s: Selection) => data!.trains[s.run.train][5]
+  const timetabled = (s: Selection, delayMin = s.live?.delayMin ?? 0) =>
+    stateAt(timesOf(s), minuteOfRun(Date.now(), s.run.day) - delayMin, (leg) => s.stopKm[leg + 1] - s.stopKm[leg])
   const kmOf = (s: Selection, st: State) => s.stopKm[st.leg] + st.f * (s.stopKm[st.leg + 1] - s.stopKm[st.leg])
-  /** km of the last reported position, while the report is recent enough to show. */
-  function liveKm(s: Selection) {
+
+  /**
+   * The last report, while recent enough to use. A moving train is carried on from the reported point at
+   * timetable pace; a train reported at a station stays there until the timetable (with its delay) leaves.
+   */
+  function fromReport(s: Selection): { state: State; km: number; ageMin: number } | undefined {
     const r = s.live?.position
-    if (!r || !(Date.now() - Date.parse(s.live!.updatedAt) < REPORT_MAX_AGE_MS)) return undefined
-    return reportedKm(s.nodeKm, r, kmOf(s, timetabled(s)))
+    if (!r) return undefined
+    const at = Date.parse(s.live!.updatedAt)
+    const age = Date.now() - at
+    if (!(age < REPORT_MAX_AGE_MS)) return undefined
+    const km = reportedKm(s.nodeKm, r, kmOf(s, timetabled(s)))
+    if (km === undefined) return undefined
+    const ageMin = Math.max(0, age / 60_000)
+    if (r.atStation) {
+      const later = kmOf(s, timetabled(s))
+      if (later <= km) return { state: stateFromKm(s.stopKm, km, true, 0), km, ageMin }
+      const state = timetabled(s)
+      return { state, km: later, ageMin }
+    }
+    const delay = minuteOfRun(at, s.run.day) - minuteAtKm(timesOf(s), s.stopKm, km)
+    const state = timetabled(s, delay)
+    return { state, km: kmOf(s, state), ageMin }
   }
-  /** A recent report wins over the timetable. */
-  function stateOf(s: Selection): State {
-    const km = liveKm(s)
-    if (km === undefined) return timetabled(s)
-    const r = s.live!.position!
-    return stateFromKm(s.stopKm, km, r.atStation, r.speedKmh ?? 0)
+
+  /** Where the selected train is now. */
+  function positionOf(s: Selection): { state: State; km: number; ageMin?: number } {
+    const reported = fromReport(s)
+    if (reported) return reported
+    const state = timetabled(s)
+    return { state, km: kmOf(s, state) }
   }
-  const headKm = (s: Selection) => liveKm(s) ?? kmOf(s, timetabled(s))
+
+  /** The km drawn on the map: eases towards the estimate over a couple of seconds after a correction. */
+  function headKm(s: Selection) {
+    const target = positionOf(s).km
+    const now = performance.now()
+    const last = s.shownKm
+    const dt = now - (s.shownAt ?? now)
+    s.shownAt = now
+    if (last === undefined || Math.abs(target - last) > 8) return (s.shownKm = target)
+    return (s.shownKm = last + (target - last) * (1 - Math.exp(-dt / 700)))
+  }
 
   function drawFleet() {
     if (!data) return
@@ -212,13 +249,13 @@ export function addTrains(map: MapLibreMap): () => void {
     const bounds = zoom >= 8 ? map.getBounds() : undefined
     const features: FeatureCollection['features'] = []
     for (const run of runs) {
-      if (sel && run.train === sel.run.train && run.back === sel.run.back) continue
+      if (sel && run.train === sel.run.train && run.day === sel.run.day) continue
       const { p, heading } = geo.locate(run, now)
       if (bounds && !bounds.contains(p)) continue
       features.push({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: p },
-        properties: { train: run.train, back: run.back, heading, colour: COLOURS[stockOf(run.train)] },
+        properties: { train: run.train, day: run.day, heading, colour: COLOURS[stockOf(run.train)] },
       })
     }
     map.getSource<GeoJSONSource>(SRC)?.setData({ type: 'FeatureCollection', features })
@@ -237,6 +274,13 @@ export function addTrains(map: MapLibreMap): () => void {
     s.stopKm = [0, ...segs.map((id) => s.line.km[ends[(at += data!.segments[id].length - 1)]])]
   }
 
+  function drawStops(s: Selection) {
+    map.getSource<GeoJSONSource>(STOPS)?.setData({
+      type: 'FeatureCollection',
+      features: s.stopKm.map((km) => ({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: pointAt(s.line, km).p } })),
+    })
+  }
+
   function drawRoute(s: Selection) {
     const head = headKm(s)
     const line = (done: boolean, coords: LngLat[]) => ({ type: 'Feature' as const, properties: { done }, geometry: { type: 'LineString' as const, coordinates: coords } })
@@ -244,17 +288,13 @@ export function addTrains(map: MapLibreMap): () => void {
       type: 'FeatureCollection',
       features: [line(true, slice(s.line, 0, head)), line(false, slice(s.line, head, lengthKm(s.line)))],
     })
-    map.getSource<GeoJSONSource>(STOPS)?.setData({
-      type: 'FeatureCollection',
-      features: s.stopKm.map((km) => ({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: pointAt(s.line, km).p } })),
-    })
   }
 
   function loadLive(s: Selection) {
     const t = data!.trains[s.run.train]
     s.liveAt = Date.now()
-    if (s.run.back < 0) return
-    void fetch(`/api/trains/live/${t[0]}?date=${startDate(Date.now(), s.run.back)}`, { signal: abort.signal })
+    if (s.run.day > istDay(Date.now())) return
+    void fetch(`/api/trains/live/${t[0]}?date=${dayText(s.run.day)}`, { signal: abort.signal })
       .then((r) => r.json() as Promise<{ available?: boolean; delayMin?: number; updatedAt?: string; position?: Report; reason?: string }>)
       .then((body) => {
         if (sel !== s) return
@@ -284,6 +324,7 @@ export function addTrains(map: MapLibreMap): () => void {
     }
     sel = { run, line: makeLine([]), stopKm: [], nodeKm: [], liveAt: 0, showStops: false }
     buildRoute(sel)
+    drawStops(sel)
     drawRoute(sel)
     loadLive(sel)
     const dot = el('div')
@@ -356,7 +397,8 @@ export function addTrains(map: MapLibreMap): () => void {
     const s = sel
     const [no, name, type, , , times] = data.trains[s.run.train]
     const stops = times.length / 2
-    const st = stateOf(s)
+    const at = positionOf(s)
+    const st = at.state
     const delay = s.live?.delayMin ?? 0
     card.hidden = false
     const scroll = card.scrollTop
@@ -364,9 +406,9 @@ export function addTrains(map: MapLibreMap): () => void {
     const close = el('button', 'atr-close', '×')
     close.setAttribute('aria-label', 'Close')
     close.onclick = () => select(undefined)
-    const placed = liveKm(s) !== undefined
+    const placed = at.ageMin !== undefined
     const lateness = delay ? `REPORTED ${delay} MIN LATE` : 'REPORTED ON TIME'
-    const badge = el('div', `atr-badge${placed ? ' live' : ''}`, placed ? `LIVE POSITION · ${lateness}` : s.live ? `ESTIMATED · ${lateness}` : 'SCHEDULED (SIMULATED)')
+    const badge = el('div', `atr-badge${placed ? ' live' : ''}`, placed ? `FROM LIVE REPORT · ${lateness}` : s.live ? `ESTIMATED · ${lateness}` : 'SCHEDULED (SIMULATED)')
     card.append(
       close,
       el('div', 'atr-title', `${no} · ${name}`),
@@ -381,13 +423,22 @@ export function addTrains(map: MapLibreMap): () => void {
     }
     const what = { waiting: 'Not yet departed', running: 'Running', halted: 'At station', arrived: 'Arrived' }[st.phase]
     stat('Status', what)
-    stat(placed ? 'Reported speed' : 'Est. speed', `${Math.round(st.speedKmh)} km/h`)
+    stat('Est. speed', `${Math.round(st.speedKmh)} km/h`)
     stat(st.phase === 'halted' ? 'At' : 'Last', station(s.run.train, st.prevStop)[1])
     stat('Next halt', st.phase === 'arrived' ? '—' : `${station(s.run.train, st.nextStop)[1]} · ${clockText(times[2 * st.nextStop] + delay)}`)
-    stat('Distance', `${Math.round(headKm(s))} / ${Math.round(lengthKm(s.line))} km`)
-    stat('Started', startDate(Date.now(), s.run.back))
-    card.append(grid)
-    if (s.live?.updatedAt) card.append(el('div', 'atr-sub', `${placed ? 'Position and delay' : 'Delay'} from RailRadar, reported ${new Date(s.live.updatedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })} IST`))
+    stat('Distance', `${Math.round(at.km)} / ${Math.round(lengthKm(s.line))} km`)
+    stat('Started', dayText(s.run.day))
+    const next = s.stopKm[st.nextStop]
+    if (st.phase === 'running' || st.phase === 'halted') {
+      const mins = Math.max(0, Math.round(times[2 * st.nextStop] + delay - minuteOfRun(Date.now(), s.run.day)))
+      stat('To next halt', `${Math.max(0, Math.round(next - at.km))} km · ${mins} min`)
+    }
+    const bar = el('div', 'atr-bar')
+    const fill = el('i')
+    fill.style.width = `${Math.min(100, (100 * at.km) / Math.max(1, lengthKm(s.line)))}%`
+    bar.append(fill)
+    card.append(grid, bar)
+    if (s.live?.updatedAt) card.append(el('div', 'atr-sub', placed ? `RailRadar report ${Math.round(at.ageMin!)} min old; position since then is estimated` : 'Delay from RailRadar'))
     else if (s.liveNote) card.append(el('div', 'atr-sub', s.liveNote))
     const follow = el('button', 'atr-action', following ? 'Following' : 'Follow train')
     follow.onclick = () => {
@@ -423,6 +474,8 @@ export function addTrains(map: MapLibreMap): () => void {
     }
     card.scrollTop = scroll
   }
+
+  let stations: ReturnType<typeof createStationLayer> | undefined
 
   // ---- search ----
   function results(q: string) {
@@ -460,26 +513,28 @@ export function addTrains(map: MapLibreMap): () => void {
   function board(index: number) {
     const [code, name, lon, lat] = data!.stations[index]
     select(undefined) // otherwise the camera would snap back to the followed train
-    const { minute, weekday } = istNow(Date.now())
-    const due: Array<{ wait: number; train: number; back: number; at: number }> = []
+    const now = Date.now()
+    const today = istDay(now)
+    const due: Array<{ wait: number; train: number; day: number; at: number }> = []
     data!.trains.forEach((t, train) => {
       const [, , , days, segs, times] = t
       for (let k = 0; k <= segs.length; k++) {
         if (geo.stopStation(train, k) !== index) continue
         const at = times[2 * k]
-        for (let back = -1; back <= Math.floor(at / 1440); back++) {
-          const wait = at - back * 1440 - minute
-          if (wait >= -2 && wait < 180 && days & (1 << (((weekday - back) % 7) + 7) % 7)) due.push({ wait, train, back, at })
+        for (let day = today + 1; day >= today - Math.floor(at / 1440); day--) {
+          const wait = at - minuteOfRun(now, day)
+          if (wait >= -2 && wait < 180 && runsOn(days, day)) due.push({ wait, train, day, at })
         }
       }
     })
     due.sort((a, b) => a.wait - b.wait)
     list.replaceChildren(el('div', 'atr-row', `${name} (${code}) · next 3 hours, scheduled`))
     for (const d of due.slice(0, 40)) {
-      const b = el('button', 'atr-row', `${clockText(d.at % 1440)}  ${data!.trains[d.train][0]} ${data!.trains[d.train][1]}`)
+      const eta = d.wait < 1 ? 'now' : `in ${Math.round(d.wait)} min`
+      const b = el('button', 'atr-row', `${clockText(d.at % 1440)}  ${data!.trains[d.train][0]} ${data!.trains[d.train][1]} · ${eta}`)
       b.onclick = () => {
         list.replaceChildren()
-        select({ train: d.train, back: d.back })
+        select({ train: d.train, day: d.day })
       }
       list.append(b)
     }
@@ -493,12 +548,14 @@ export function addTrains(map: MapLibreMap): () => void {
   const hitAt = (e: MapMouseEvent) => {
     const layers = [ICONS, DOTS].filter((id) => map.getLayer(id))
     const hit = map.queryRenderedFeatures([[e.point.x - 9, e.point.y - 9], [e.point.x + 9, e.point.y + 9]], { layers })[0]
-    return hit ? { train: Number(hit.properties.train), back: Number(hit.properties.back) } : undefined
+    return hit ? { train: Number(hit.properties.train), day: Number(hit.properties.day) } : undefined
   }
   const onClick = (e: MapMouseEvent) => {
     list.replaceChildren()
     const run = hitAt(e)
-    if (run) select(run)
+    if (run) return select(run)
+    const station = stations?.hitAt(e.point)
+    if (station !== undefined) board(station)
   }
   const onMove = (e: MapMouseEvent) => {
     if (e.originalEvent.buttons || !data) return
@@ -533,7 +590,7 @@ export function addTrains(map: MapLibreMap): () => void {
     const now = performance.now()
     const zoom = map.getZoom()
     // redraw the whole fleet often only when few trains are on screen
-    if (now - drawnAt > (zoom >= 10 ? 150 : 1500)) {
+    if (now - drawnAt > (zoom >= 10 ? 200 : zoom >= 6 ? 1500 : 4000)) {
       drawnAt = now
       drawFleet()
     }
@@ -541,7 +598,11 @@ export function addTrains(map: MapLibreMap): () => void {
     if (Date.now() - sel.liveAt > LIVE_REFRESH_MS) loadLive(sel)
     const { p, heading } = pointAt(sel.line, headKm(sel))
     marker?.setLngLat(p).setRotation(heading)
-    if (following && !holding && now > settleUntil && !map.isZooming() && !map.isRotating()) map.jumpTo({ center: focus(sel) })
+    if (following && !holding && now > settleUntil && !map.isZooming() && !map.isRotating()) {
+      const to = focus(sel)
+      const c = map.getCenter()
+      if (Math.abs(c.lng - to[0]) > 1e-7 || Math.abs(c.lat - to[1]) > 1e-7) map.jumpTo({ center: to })
+    }
     if (now - cardAt > 2000) {
       cardAt = now
       drawRoute(sel)
@@ -561,6 +622,7 @@ export function addTrains(map: MapLibreMap): () => void {
       body.tracks = tracks
       data = body
       geo = makeGeometry(body)
+      stations = createStationLayer(map, body, board)
       drawFleet()
       results(input.value.trim())
     })
@@ -573,6 +635,7 @@ export function addTrains(map: MapLibreMap): () => void {
   return () => {
     stopped = true
     abort.abort()
+    stations?.destroy()
     cancelAnimationFrame(frameId)
     canvas.removeEventListener('pointerdown', down)
     canvas.removeEventListener('wheel', wheel)

@@ -712,6 +712,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
     gestures(true)
   }
 
+  let before: { projection: ReturnType<MapLibreMap['getProjection']>; pixelRatio: number } | undefined
   let savedSky: ReturnType<MapLibreMap['getSky']> | undefined
   const restoreSky = () => {
     if (savedSky) map.setSky(savedSky)
@@ -722,11 +723,12 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
   function restore() {
     restoreSky()
     map.setMaxZoom(maxZoom)
-    map.setProjection({ type: 'globe' })
+    map.setProjection(before?.projection ?? { type: 'globe' })
     map.setCenterClampedToGround(true)
     map.setMaxPitch(85)
     if (terrain) map.setTerrain(terrain)
-    map.setPixelRatio(sharp)
+    map.setPixelRatio(before?.pixelRatio ?? sharp)
+    before = undefined
   }
 
   return {
@@ -734,6 +736,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
       const f = getFrame()
       if (!f) return
       if (!map.getLayer(LAYER)) map.addLayer(layer)
+      before ??= { projection: map.getProjection(), pixelRatio: map.getPixelRatio() }
       release()
       active = true
       planeScale = planeShown = 1
@@ -762,6 +765,10 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
     },
     destroy() {
       destroyed = true
+      if (active && map.style) {
+        restore() // switching to trains mid-chase must not leave the map in chase mode
+        map.jumpTo({ zoom: Math.min(map.getZoom(), 7), pitch: 0, bearing: 0, padding: { top: 0, bottom: 0, left: 0, right: 0 } })
+      }
       release()
       box.removeEventListener('pointerdown', down)
       box.removeEventListener('wheel', wheel)

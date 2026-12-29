@@ -486,6 +486,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     if (next === dim) return
     dim = next
     paintDim()
+    replay.setVisible(dim === '3d')
     select(selected) // restart the selection in the new mode
   }
   const airportPanel = createAirportPanel(map.getContainer(), () => selectAirport(undefined), (hex) => select(hex))
@@ -957,6 +958,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     const minDot = Math.cos(visibleRadiusDeg() * RAD)
     const features: Feature[] = []
     const models: FleetPlane[] = []
+    const recorded: FleetPlane[] = []
     // beside a locked 3D flight, only aircraft this close to it are shown
     const locked = immersive.isActive ? find(selected) : undefined
     const at = locked ? shown(locked, now) : undefined
@@ -968,9 +970,17 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
       const cl = Math.cos(lat)
       // dot product of the aircraft's and the view centre's position vectors: > 0 means the near side
       const facing = cl * Math.cos(lon) * cx + cl * Math.sin(lon) * cy + Math.sin(lat) * cz
-      if (a.hex === selected) continue // drawn as a marker, see markerLoop
+      const plane = (): FleetPlane => ({ hex: a.hex, lon: p[0], lat: p[1], altFt: typeof a.alt === 'number' ? a.alt : 0, headingDeg: a.track ?? 0, speedKt: stale || a.alt === 'ground' ? 0 : a.gs ?? 0 })
+      if (a.hex === selected) {
+        if (dim === '3d') recorded.push(plane())
+        continue // drawn as a marker, see markerLoop
+      }
       if (facing < minDot) continue
-      if (dim === '3d' && enabled && (!at || distanceNm({ lat: at[1], lon: at[0] }, { lat: p[1], lon: p[0] }) <= NEAR_NM)) models.push({ hex: a.hex, lon: p[0], lat: p[1], altFt: typeof a.alt === 'number' ? a.alt : 0, headingDeg: a.track ?? 0, speedKt: stale || a.alt === 'ground' ? 0 : a.gs ?? 0 })
+      if (dim === '3d' && enabled && (!at || distanceNm({ lat: at[1], lon: at[0] }, { lat: p[1], lon: p[0] }) <= NEAR_NM)) {
+        const m = plane()
+        models.push(m)
+        recorded.push(m)
+      }
       if (dim === '3d') continue // the 3D models are the only drawing, so no map symbols are built
       features.push({
         type: 'Feature',
@@ -987,7 +997,7 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     }
     shownCount = dim === '3d' ? models.length : features.length
     fleetList = models
-    replay.record(models)
+    replay.record(recorded)
     map.triggerRepaint()
     // Skip expensive GeoJSON worker updates while 3D models replace the 2D symbol layer
     if (dim !== '3d') src.setData({ type: 'FeatureCollection', features })
@@ -1395,9 +1405,12 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
   }
 
   // Redraw shortly after the view settles so the newly visible side fills in
-  const onMoveEnd = () => {
-    window.clearTimeout(moveTimer)
-    moveTimer = window.setTimeout(() => {
+  // Throttled, not debounced: follow and chase move the camera every frame. The idle spin is ignored,
+  // otherwise an untouched tab keeps loading new regions.
+  const onMoveEnd = (e?: object) => {
+    if (e && 'atlasRotate' in e) return
+    moveTimer ??= window.setTimeout(() => {
+      moveTimer = undefined
       if (!enabled) return
       draw()
       refreshRegion()

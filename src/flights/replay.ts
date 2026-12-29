@@ -75,6 +75,8 @@ export function createReplay(container: HTMLElement, onTick: (t: number | null) 
     seek(t)
   }, 100)
   paint()
+  // hidden until 3D: playback is drawn by the 3D models only
+  bar.style.display = 'none'
 
   /** Position of one aircraft at the replay time, interpolated between recordings. */
   function at(hex: string, t: number): FleetPlane | undefined {
@@ -90,6 +92,14 @@ export function createReplay(container: HTMLElement, onTick: (t: number | null) 
   }
 
   return {
+    setVisible(on: boolean) {
+      bar.style.display = on ? 'flex' : 'none'
+      if (on || clock.at === null) return
+      playing = false
+      clock.at = null
+      paint()
+      onTick(null)
+    },
     record(planes: FleetPlane[]) {
       const t = Date.now()
       if (!planes.length || (log.length && t - log[log.length - 1].t < 5000)) return

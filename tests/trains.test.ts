@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { activeRuns, istNow, makeGeometry, makeLine, pointAt, profile, runFor, stateAt, hopPoints, joinHops, reportedKm, stateFromKm, type TrainData } from '../src/trains/sim.ts'
+import { activeRuns, dayText, istDay, minuteAtKm, minuteOfRun, makeGeometry, makeLine, pointAt, profile, runFor, stateAt, hopPoints, joinHops, reportedKm, stateFromKm, type TrainData } from '../src/trains/sim.ts'
 
 const ist = (s: string) => Date.parse(`${s}+05:30`)
 const data = JSON.parse(readFileSync(new URL('../public/trains/india.json', import.meta.url), 'utf8')) as TrainData
 const find = (no: string) => data.trains.findIndex((t) => t[0] === no)
 
 test('IST does not depend on the viewer time zone', () => {
-  assert.deepEqual(istNow(ist('2026-12-28T01:30:00')), { minute: 90, weekday: 1, date: '2026-12-28' })
+  const ms = ist('2026-12-28T01:30:00')
+  assert.equal(minuteOfRun(ms, istDay(ms)), 90)
+  assert.equal(dayText(istDay(ms)), '2026-12-28')
 })
 
 test('speed profile starts and ends at rest and never goes backwards', () => {
@@ -34,7 +36,7 @@ test('halts, origin and destination', () => {
 
 test('a multi-day train is still found after midnight', () => {
   const train = find('12621') // Chennai 22:00, New Delhi two days later
-  assert.deepEqual(runFor(data, train, ist('2026-12-28T01:00:00')), { train, back: 1 })
+  assert.deepEqual(runFor(data, train, ist('2026-12-28T01:00:00')), { train, day: istDay(ist('2026-12-27T12:00:00')) })
   assert.equal(activeRuns(data, ist('2026-12-28T01:00:00')).filter((r) => r.train === train).length, 2)
 })
 
@@ -92,4 +94,24 @@ test('a reported position is placed on the route', () => {
   assert.deepEqual([st.leg, st.f, st.phase, st.speedKmh], [0, 0.52, 'running', 80])
   assert.equal(stateFromKm([0, 40, 100], 40, true, 0).phase, 'halted')
   assert.equal(stateFromKm([0, 40, 100], 100, true, 0).phase, 'arrived')
+})
+
+test('a run keeps its position across midnight', () => {
+  const before = ist('2026-12-29T23:59:50')
+  const geo = makeGeometry(data)
+  for (const run of activeRuns(data, before).slice(0, 300)) {
+    const a = geo.locate(run, before).p
+    const b = geo.locate(run, before + 20_000).p
+    assert.ok(Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) < 0.2)
+  }
+})
+
+test('minuteAtKm is the inverse of the timetable position', () => {
+  const times = [0, 0, 60, 65, 130, 130]
+  const stopKm = [0, 80, 170]
+  for (const minute of [10, 30, 59, 70, 100]) {
+    const s = stateAt(times, minute, (leg) => stopKm[leg + 1] - stopKm[leg])
+    const km = stopKm[s.leg] + s.f * (stopKm[s.leg + 1] - stopKm[s.leg])
+    assert.ok(Math.abs(minuteAtKm(times, stopKm, km) - minute) < 0.01)
+  }
 })

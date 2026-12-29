@@ -18,10 +18,10 @@ export default function App() {
   const [loaderFading, setLoaderFading] = useState(false)
   const [minWaitDone, setMinWaitDone] = useState(false)
 
-  // Always hold the launch screen for at least 10 seconds so assets & feeds settle cleanly
+  // Hold the launch screen briefly so it does not just flash
   useEffect(() => {
     const start = Date.now()
-    const MIN_MS = 2_000
+    const MIN_MS = 600
     const tick = window.setInterval(() => {
       const elapsed = Date.now() - start
       const pct = Math.min(100, (elapsed / MIN_MS) * 100)

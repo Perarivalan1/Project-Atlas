@@ -39,11 +39,10 @@ const server = createServer((req, res) => {
   req.url = originalUrl.slice('/api/flights'.length) || '/'
 
   void flightsHandler(req, res, (error) => {
-    if (error) {
-      console.error('[ATLAS] Flight API error:', error)
-      if (!res.headersSent) res.writeHead(500)
-      if (!res.writableEnded) res.end('Internal server error')
-    }
+    if (error) console.error('[ATLAS] Flight API error:', error)
+    // next() without an error means the request was not handled (not a GET): answer instead of hanging
+    if (!res.headersSent) res.writeHead(error ? 500 : 405)
+    if (!res.writableEnded) res.end(error ? 'Internal server error' : 'Method not allowed')
   })
 })
 

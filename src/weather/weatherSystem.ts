@@ -706,8 +706,8 @@ export function createWeatherSystem(map: MapLibreMap): WeatherSystem {
   const onResize = () => resizeCanvas()
   const onMoveEnd = () => {
     if (!enabled) return
-    window.clearTimeout(moveTimer)
-    moveTimer = window.setTimeout(() => {
+    moveTimer ??= window.setTimeout(() => {
+      moveTimer = undefined
       const c = map.getCenter()
       void fetchPointWeather(c.lat, c.lng)
       void loadWeatherGrid()

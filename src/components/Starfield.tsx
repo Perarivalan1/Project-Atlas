@@ -204,11 +204,10 @@ export function Starfield({ viewRef }: Props) {
       const targetLng = viewRef.current.lng
       const targetLat = viewRef.current.lat
       if (useMotion) {
-        let dLng = targetLng - smoothLng
-        if (dLng > 180) dLng -= 360
-        if (dLng < -180) dLng += 360
-        smoothLng += dLng * 0.14
-        smoothLat += (targetLat - smoothLat) * 0.14
+        // smoothLng is unbounded, so take the difference modulo a full turn
+        const dLng = (((((targetLng - smoothLng) % 360) + 540) % 360) + 360) % 360 - 180
+        smoothLng += dLng * 0.26
+        smoothLat += (targetLat - smoothLat) * 0.26
       }
 
       const ox = useMotion ? -smoothLng * PARALLAX_PX_PER_DEG : 0
@@ -274,8 +273,12 @@ export function Starfield({ viewRef }: Props) {
       }
     }
 
+    let drawn = 0
     const loop = (now: number) => {
-      drawFrame(now * 0.001, true)
+      if (now - drawn >= 32) {
+        drawn = now // about 30 fps is enough for twinkling
+        drawFrame(now * 0.001, true)
+      }
       raf = requestAnimationFrame(loop)
     }
 

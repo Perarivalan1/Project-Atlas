@@ -40,31 +40,6 @@ export function splitAtAntimeridian(points: Array<[number, number]>): Array<Arra
   return parts.filter((part) => part.length > 1)
 }
 
-/** Great-circle path from a to b as [lon, lat] pieces (split at the date line). */
-export function greatCircle(a: LatLon, b: LatLon): Array<Array<[number, number]>> {
-  const vec = (p: LatLon): [number, number, number] => [
-    Math.cos(p.lat * RAD) * Math.cos(p.lon * RAD),
-    Math.cos(p.lat * RAD) * Math.sin(p.lon * RAD),
-    Math.sin(p.lat * RAD),
-  ]
-  const va = vec(a)
-  const vb = vec(b)
-  const omega = Math.acos(Math.max(-1, Math.min(1, va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2])))
-  const steps = Math.max(2, Math.min(180, Math.ceil(omega / (Math.PI / 90))))
-  const sinOmega = Math.sin(omega)
-  const points: Array<[number, number]> = []
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps
-    const wa = sinOmega < 1e-8 ? 1 - t : Math.sin((1 - t) * omega) / sinOmega
-    const wb = sinOmega < 1e-8 ? t : Math.sin(t * omega) / sinOmega
-    const x = va[0] * wa + vb[0] * wb
-    const y = va[1] * wa + vb[1] * wb
-    const z = va[2] * wa + vb[2] * wb
-    points.push([Math.atan2(y, x) / RAD, Math.atan2(z, Math.hypot(x, y)) / RAD])
-  }
-  return splitAtAntimeridian(points)
-}
-
 export function formatDuration(hours: number): string {
   const totalMinutes = Math.max(1, Math.round(hours * 60))
   const h = Math.floor(totalMinutes / 60)

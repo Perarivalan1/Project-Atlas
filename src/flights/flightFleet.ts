@@ -87,7 +87,9 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
   const mid = tier(simpleModel(), MID_MAX)
   const detail = tier(detailedModel(), DETAIL_MAX)
   let destroyed = false
-  void loadFleetGeometries()
+  // the 4.7 MB model is only needed once there is something to draw in 3D
+  let requested = false
+  const loadModel = () => void loadFleetGeometries()
     .then((geos) => {
       if (destroyed) return
       for (const [mesh, geo, n] of [[mid, geos.simple, MID_MAX], [detail, geos.detail, DETAIL_MAX]] as const) {
@@ -239,6 +241,10 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
     },
     render(_gl, args) {
       const list = getPlanes()
+      if (list.length && !requested) {
+        requested = true
+        loadModel()
+      }
       legend.hidden = !list.length || !map.dragPan.isEnabled() || map.getContainer().clientWidth <= 600 // the locked view has its own legend
       if (!renderer || !list.length) return void (placedCount = 0)
       const zoom = map.getZoom()

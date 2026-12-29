@@ -4,7 +4,6 @@ import * as maplibregl from 'maplibre-gl'
 import { setWorkerUrl } from 'maplibre-gl'
 import maplibreWorker from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
 import { GLOBE_DEFAULTS, GLOBE_STYLE } from '../config/mapConfig'
-import { addLiveFlights } from '../flights/flights'
 
 export interface GlobeView {
   lng: number
@@ -166,12 +165,8 @@ export function useGlobe() {
       ) {
         const center = map.getCenter()
 
-        map.jumpTo({
-          center: [
-            center.lng + ROTATE_DEG_PER_SEC * dt,
-            center.lat,
-          ],
-        })
+        // tagged so that data loaders can tell the idle spin from the user moving the map
+        map.jumpTo({ center: [center.lng + ROTATE_DEG_PER_SEC * dt, center.lat] }, { atlasRotate: true })
       }
 
       raf = requestAnimationFrame(tick)
@@ -196,14 +191,20 @@ export function useGlobe() {
   useEffect(() => {
     const map = mapRef.current
     if (!map || !mapLoaded) return
-    if (traffic === 'flights') return addLiveFlights(map)
     let remove: (() => void) | undefined
     let cancelled = false
-    void import('../trains/trains').then(({ addTrains }) => {
-      if (cancelled) return
-      setRotating(false)
-      remove = addTrains(map)
-    })
+    // each layer is its own download, so the globe appears before either has arrived
+    const load =
+      traffic === 'flights'
+        ? import('../flights/flights').then((m) => m.addLiveFlights)
+        : import('../trains/trains').then((m) => m.addTrains)
+    load
+      .then((add) => {
+        if (cancelled) return
+        if (traffic === 'trains') setRotating(false)
+        remove = add(map)
+      })
+      .catch((err: unknown) => console.error('[ATLAS] Could not load the layer:', err))
     return () => {
       cancelled = true
       remove?.()

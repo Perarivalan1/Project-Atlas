@@ -6,7 +6,7 @@ import {
   type Map as MapLibreMap,
 } from 'maplibre-gl'
 
-import { RAD, bearingDeg, distanceNm } from './flightGeo'
+import { RAD, distanceNm } from './flightGeo'
 
 type AirportRow = [
   icao: string,
@@ -251,10 +251,6 @@ export interface AirportLayer {
     lon: number,
     maxNm: number,
   ): Airport | undefined
-
-  takeoffOnRunway<T extends number[]>(
-    points: T[],
-  ): T[] | undefined
 
   /** The airport icon under a screen point, if any. */
   hit(point: { x: number; y: number }): Airport | undefined
@@ -646,11 +642,8 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
   // ------------------------------------------------
 
   function onMove() {
-    if (timer !== undefined) {
-      window.clearTimeout(timer)
-    }
-
-    timer = window.setTimeout(() => {
+    // throttled, not debounced: a followed aircraft moves the camera every frame
+    timer ??= window.setTimeout(() => {
       timer = undefined
       refreshLabels()
     }, 150)
@@ -837,161 +830,6 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
   }
 
   // ------------------------------------------------
-  // TAKEOFF RUNWAY MATCHING
-  // ------------------------------------------------
-
-  function takeoffOnRunway<T extends number[]>(
-    points: T[],
-  ): T[] | undefined {
-    if (points.length < 2) return undefined
-
-    const first = points[0]
-
-    if (!first || !validCoordinates(first[1], first[0])) {
-      return undefined
-    }
-
-    const p0 = {
-      lat: first[1],
-      lon: first[0],
-    }
-
-    const airport = nearest(
-      p0.lat,
-      p0.lon,
-      5,
-    )
-
-    const airportRunways =
-      airport && runways[airport.icao]
-
-    if (!airport || !airportRunways?.length) {
-      return undefined
-    }
-
-    // Find a point sufficiently far from the starting location.
-    let j = 1
-
-    while (j < points.length) {
-      const point = points[j]
-
-      if (
-        distanceNm(p0, {
-          lat: point[1],
-          lon: point[0],
-        }) >= 2
-      ) {
-        break
-      }
-
-      j++
-    }
-
-    if (j >= points.length) {
-      return undefined
-    }
-
-    const heading = bearingDeg(
-      p0,
-      {
-        lat: points[j][1],
-        lon: points[j][0],
-      },
-    )
-
-    let best:
-      | {
-          from: [number, number]
-          to: [number, number]
-          diff: number
-        }
-      | undefined
-
-    // Test both directions of every runway.
-    for (const [lat1, lon1, lat2, lon2] of airportRunways) {
-      const directions: Array<
-        [[number, number], [number, number]]
-      > = [
-        [
-          [lon1, lat1],
-          [lon2, lat2],
-        ],
-        [
-          [lon2, lat2],
-          [lon1, lat1],
-        ],
-      ]
-
-      for (const [from, to] of directions) {
-        const runwayHeading = bearingDeg(
-          {
-            lat: from[1],
-            lon: from[0],
-          },
-          {
-            lat: to[1],
-            lon: to[0],
-          },
-        )
-
-        const diff = Math.abs(
-          ((runwayHeading - heading + 540) % 360) - 180,
-        )
-
-        if (!best || diff < best.diff) {
-          best = {
-            from,
-            to,
-            diff,
-          }
-        }
-      }
-    }
-
-    // Reject a runway if its direction differs too much.
-    if (!best || best.diff > 60) {
-      return undefined
-    }
-
-    // Skip points still close to the runway's far end.
-    let k = 1
-
-    while (k < points.length) {
-      const point = points[k]
-
-      if (
-        distanceNm(
-          {
-            lat: best.to[1],
-            lon: best.to[0],
-          },
-          {
-            lat: point[1],
-            lon: point[0],
-          },
-        ) >= 2.5
-      ) {
-        break
-      }
-
-      k++
-    }
-
-    // Preserve the coordinate dimensions of original points.
-    const pad = (point: [number, number]): T => [
-      point[0],
-      point[1],
-      ...points[0].slice(2).map(() => 0),
-    ] as T
-
-    return [
-      pad(best.from),
-      pad(best.to),
-      ...points.slice(k),
-    ]
-  }
-
-  // ------------------------------------------------
   // DESTROY
   // ------------------------------------------------
 
@@ -1042,7 +880,6 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
 
   return {
     nearest,
-    takeoffOnRunway,
     hit,
     search,
     runwaysOf,

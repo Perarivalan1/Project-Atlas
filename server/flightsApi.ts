@@ -766,6 +766,11 @@ export function createFlightsHandler(cfg: FlightsConfig) {
         .then((value) => {
           const entry = { at: Date.now(), value }
           cache.set(key, entry)
+          // world snapshots are large: keep only the few newest areas
+          if (key.startsWith('world:')) {
+            const areas = [...cache.keys()].filter((k) => k.startsWith('world:'))
+            for (const old of areas.sort((a, b) => cache.get(a)!.at - cache.get(b)!.at).slice(0, -12)) cache.delete(old)
+          }
           if (cache.size > 400) {
             const oldest = [...cache.entries()].sort((a, b) => a[1].at - b[1].at)[0]
             if (oldest) cache.delete(oldest[0])
@@ -1084,26 +1089,6 @@ export function createFlightsHandler(cfg: FlightsConfig) {
     if (req.method !== 'GET') return next()
     const url = new URL(req.url ?? '/', 'http://localhost')
     try {
-      if (url.pathname === '/diag') {
-        // Connectivity check for deployment problems. Touches only site root pages (no API requests used)
-        // and reports status, timing and error code only.
-        const probe = async (name: string, target: string) => {
-          const t0 = Date.now()
-          try {
-            const r = await fetch(target, { method: 'GET', signal: AbortSignal.timeout(9000), redirect: 'manual' })
-            return [name, { ok: true, status: r.status, ms: Date.now() - t0 }] as const
-          } catch (e) {
-            return [name, { ok: false, ms: Date.now() - t0, error: causeOf(e).replace(/[() ]/g, '') || 'failed' }] as const
-          }
-        }
-        const results = await Promise.all([
-          probe('adsblol_api', new URL(cfg.adsbLolUrl).origin + '/'),
-          probe('adsbdb', new URL(cfg.adsbdbUrl).origin + '/'),
-          probe('example_com', 'https://example.com/'),
-        ])
-        return json(res, 200, Object.fromEntries(results))
-      }
-
       if (url.pathname === '/status') {
         const now = Date.now()
         return json(res, 200, {
@@ -1122,8 +1107,13 @@ export function createFlightsHandler(cfg: FlightsConfig) {
         // Centre of the area to load, rounded so everyone looking at the same part shares one request.
         const wide = url.searchParams.get('wide') === '1'
         const grid = wide ? 5 : 1
-        const qLat = Math.max(-75, Math.min(75, Math.round((Number(url.searchParams.get('lat')) || 30) / grid) * grid))
-        const qLon = Math.max(-180, Math.min(180, Math.round((Number(url.searchParams.get('lon')) || 10) / grid) * grid))
+        // 0 is a real coordinate: only a missing or unreadable value gets the default
+        const coord = (key: string, fallback: number) => {
+          const raw = url.searchParams.get(key)
+          return raw && Number.isFinite(Number(raw)) ? Number(raw) : fallback
+        }
+        const qLat = Math.max(-75, Math.min(75, Math.round((coord('lat', 30)) / grid) * grid))
+        const qLon = Math.max(-180, Math.min(180, Math.round((coord('lon', 10)) / grid) * grid))
         const circles = wide ? 7 : 1
         // A little shorter than the browser's poll interval, so its next request is never answered from cache.
         const r = await cached(`world:${qLat}:${qLon}:${circles}`, cfg.pollMs * 0.9, worldGuard, () => fetchRegion(qLat, qLon, circles))
@@ -1199,17 +1189,6 @@ export function createFlightsHandler(cfg: FlightsConfig) {
         })
         if (list.length && Object.keys(routes).length === 0 && blocked) return sendError(res, blocked)
         return json(res, 200, { routes, ...(blocked ? { partial: true } : {}) })
-      }
-
-      const traceTest = /^\/trace-test\/([0-9a-fA-F]{6})$/.exec(url.pathname)
-      if (traceTest) {
-        // For checking deployments: which trace address answers for this aircraft
-        const out = []
-        for (const target of traceUrls(traceTest[1].toLowerCase())) {
-          const r = await rawJson(target)
-          out.push({ url: target, status: r.status, error: r.error, points: r.body === undefined ? undefined : (parseTrace(r.body)?.points.length ?? 0) })
-        }
-        return json(res, 200, out)
       }
 
       return json(res, 404, { error: { kind: 'not_found', message: 'Unknown flights endpoint' } })
