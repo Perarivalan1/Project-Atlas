@@ -289,7 +289,6 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
   const sharp = Math.min(window.devicePixelRatio || 1, window.matchMedia('(pointer: coarse)').matches ? 1.75 : 2)
   let look = 0 // how far you have turned your head from straight ahead
   let tilt = 72
-  let exaggerate = 1 // true height while flying; taller in the full path view
   const origin = new THREE.Vector3()
   let built = ''
 
@@ -339,7 +338,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
         }
       }
     }
-    const points = samples.map((v) => new THREE.Vector3().setFromMatrixPosition(model(v.x, v.y, Math.max(0, v.z * FT) * 0.3048 * exaggerate)).sub(origin))
+    const points = samples.map((v) => new THREE.Vector3().setFromMatrixPosition(model(v.x, v.y, Math.max(0, v.z * FT) * 0.3048)).sub(origin))
     const SIDES = 6
     const pos: number[] = []
     const sides: number[] = []
@@ -407,7 +406,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
             const metresPerPx = (40075016 * Math.cos((f.lat * Math.PI) / 180)) / (512 * 2 ** zoom)
       const size = (Math.max(full ? 16 : shipPx * planeShown * (mobile() ? 0.7 : 1), 40 / metresPerPx) * metresPerPx) / 9
       const groundM = map.queryTerrainElevation([f.lon, f.lat]) ?? 0 // 0 while terrain is off
-      const hereM = Math.max(Math.max(0, altFt) * 0.3048 * exaggerate, groundM + size)
+      const hereM = Math.max(Math.max(0, altFt) * 0.3048, groundM + Math.min(size, 40)) // true height at every zoom
       const here = model(f.lon, f.lat, hereM)
       const unit = globe ? 1 / EARTH_M : MercatorCoordinate.fromLngLat([f.lon, f.lat]).meterInMercatorCoordinateUnits()
       const width = 2.8 * metresPerPx * unit
@@ -420,7 +419,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
       }
       let end = f.trail.length
       while (end > 0 && ahead(f.trail[end - 1])) end--
-      const key = `${f.trailKey}:${end}:${exaggerate}:${globe}`
+      const key = `${f.trailKey}:${end}:${globe}`
       if (key !== built) {
         built = key
         origin.setFromMatrixPosition(here)
@@ -433,7 +432,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
       const moved = `${built}:${f.lon.toFixed(5)}:${f.lat.toFixed(5)}:${Math.round(hereM)}`
       if (moved !== tailKey) {
         tailKey = moved
-        build(tail, tailWall, tailCore, last ? [last, [f.lon, f.lat, hereM / 0.3048 / exaggerate]] : [], false)
+        build(tail, tailWall, tailCore, last ? [last, [f.lon, f.lat, hereM / 0.3048]] : [], false)
       }
       const heading = full ? f.headingDeg : cam.heading
       storm.update({
@@ -474,7 +473,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
   let dragged = 0
   const mobile = () => map.getContainer().clientWidth <= 600
   // keep the aircraft clear of the flight card: beside it on desktop, above it on phones
-  const padding = () => ({ top: 0, left: 0, right: mobile() ? 0 : 356, bottom: mobile() ? map.getContainer().clientHeight * 0.45 : 0 })
+  const padding = () => ({ top: mobile() ? 160 : 0, left: 0, right: mobile() ? 0 : 356, bottom: mobile() ? map.getContainer().clientHeight * 0.45 : 0 })
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v))
 
   const legend = createAltitudeLegend()
@@ -592,13 +591,12 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
     att.pitch = att.bank = att.rate = 0
     att.heading = f.headingDeg
     att.at = performance.now()
-    exaggerate = 1
     mark(level)
     boost = LEVELS[level].boost
     shipPx = LEVELS[level].px
     gestures(false)
     legend.hidden = mobile()
-    views.style.top = mobile() ? 'max(64px, calc(env(safe-area-inset-top) + 56px))' : ''
+    views.style.top = mobile() ? 'max(110px, calc(env(safe-area-inset-top) + 102px))' : ''
     views.style.bottom = mobile() ? '' : '20px'
     // 3D terrain is the costliest thing to redraw while the camera moves every frame
     terrain = map.getTerrain() ?? terrain
@@ -632,19 +630,32 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
     const lon = Math.atan2(mid.x, mid.z)
     const room = Math.max(200, Math.min(map.getContainer().clientWidth - padding().right, map.getContainer().clientHeight))
     const zoom = clamp(Math.log2((0.32 * room * 2 * Math.PI * Math.cos(lat)) / (512 * Math.sin(spread))), 2, 9.5)
-    // tall enough that the highest point stands about 90 px above the ground
-    const top = Math.max(1000, f.altFt, ...f.trail.map((p) => p[2])) * 0.3048
-    exaggerate = Math.round(clamp((90 * 40075016 * Math.cos(lat)) / (512 * 2 ** zoom) / top, 1, 40))
     // look across the line from the first report to the aircraft
     const start = f.trail[0] ?? [f.lon, f.lat, 0]
     const course = (Math.atan2((((f.lon - start[0] + 540) % 360) - 180) * Math.cos(lat), f.lat - start[1]) * 180) / Math.PI
     map.flyTo({ center: [(lon * 180) / Math.PI, (lat * 180) / Math.PI], zoom, pitch: 55, bearing: course - 70, padding: padding(), duration: 1800, essential: true })
   }
 
+  function attitude(f: SkyFrame, now: number, ease: (rate: number) => number) {
+    const airborne = f.altFt > 0 && f.gsKt > 60
+    if (f.headingDeg !== att.heading) {
+      const change = ((((f.headingDeg - att.heading) % 360) + 540) % 360) - 180
+      const rate = clamp(change / Math.max(1, (now - att.at) / 1000), -3, 3) // degrees per second
+      att.rate = Math.abs(change) < 2 ? 0 : rate
+      att.heading = f.headingDeg
+      att.at = now
+    } else if (now - att.at > 15000) att.rate = 0 // steady heading: wings level
+    const speed = f.gsKt * 0.514444
+    // the true path angle is only a few degrees and cannot be seen on a small model: show it three times over
+    const pitch = airborne ? clamp(3 * Math.atan2(f.vrFpm * 0.00508, speed), -0.3, 0.3) : 0
+    const bank = airborne ? clamp(Math.atan((speed * att.rate * Math.PI) / 180 / 9.81), -0.52, 0.52) : 0
+    att.pitch += (pitch - att.pitch) * ease(1)
+    att.bank += (bank - att.bank) * ease(1)
+  }
+
   function follow() {
     if (!active) return
     raf = requestAnimationFrame(follow)
-    if (full) return
     const f = getFrame()
     if (!f) return
     frameNow = f
@@ -652,6 +663,11 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
     const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000))
     last = now
     const ease = (rate: number) => 1 - Math.exp(-rate * dt) // same speed at any frame rate
+    attitude(f, now, ease)
+    if (full) {
+      map.triggerRepaint() // the camera is yours here, but the aircraft keeps flying
+      return
+    }
     const t = Math.min(1, (now - fly.at) / FLY_MS)
     const e = t * t * (3 - 2 * t)
     boost += (LEVELS[level].boost - boost) * ease(4.5)
@@ -662,19 +678,6 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
     cam.alt += (f.altFt * 0.3048 - cam.alt) * ease(5) // smoothly follow live altitude changes
     const turnBy = ((((f.headingDeg - cam.heading) % 360) + 540) % 360) - 180
     cam.heading += clamp(turnBy * ease(2.2), -8 * dt, 8 * dt) // smooth, brisk turn without snapping
-    const airborne = f.altFt > 0 && f.gsKt > 60
-    if (f.headingDeg !== att.heading) {
-      const change = ((((f.headingDeg - att.heading) % 360) + 540) % 360) - 180
-      const rate = clamp(change / Math.max(1, (now - att.at) / 1000), -3, 3) // degrees per second
-      att.rate = Math.abs(change) < 2 ? 0 : rate
-      att.heading = f.headingDeg
-      att.at = now
-    } else if (now - att.at > 15000) att.rate = 0 // steady heading: wings level
-    const speed = f.gsKt * 0.514444
-    const pitch = airborne ? clamp(Math.atan2(f.vrFpm * 0.00508, speed), -0.26, 0.26) : 0
-    const bank = airborne ? clamp(Math.atan((speed * att.rate * Math.PI) / 180 / 9.81), -0.52, 0.52) : 0
-    att.pitch += (pitch - att.pitch) * ease(1)
-    att.bank += (bank - att.bank) * ease(1)
     // shrink the offset as we zoom in, so the aircraft never slides off screen
     const off = (1 - e) * Math.min(1, 2 ** (fly.zoom - cam.zoom))
     if (!flat && cam.zoom >= 6) {

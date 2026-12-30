@@ -431,6 +431,9 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     'position:absolute;top:max(16px, env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:7;display:flex;gap:2px;padding:3px;border-radius:99px;' +
     'background:rgba(8,12,20,.72);backdrop-filter:blur(20px) saturate(150%);-webkit-backdrop-filter:blur(20px) saturate(150%);' +
     'border:1px solid rgba(255,255,255,.09);box-shadow:0 8px 28px rgba(0,0,0,.38)'
+  // on phones the 2D Map / 3D Globe switch holds the top row, so this one sits under it
+  if (window.matchMedia('(max-width: 600px)').matches)
+    Object.assign(dimBar.style, { left: 'auto', right: '16px', transform: 'none', top: 'max(62px, calc(env(safe-area-inset-top) + 54px))' })
   const dimButtons = (['2d', '3d'] as const).map((id) => {
     const b = document.createElement('button')
     b.type = 'button'

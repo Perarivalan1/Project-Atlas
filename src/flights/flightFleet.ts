@@ -157,13 +157,8 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
       const s = map.project([p.lon, p.lat])
       return { p, d: Math.hypot(s.x - clientWidth / 2, s.y - clientHeight / 2) }
     }).sort((a, b) => a.d - b.d)
-    // real heights are invisible from far out, so stretch them until 40,000 ft is about 120 px
-    const mpp = (40075016 * Math.cos((c.lat * Math.PI) / 180)) / (512 * 2 ** zoom)
     const dragOn = map.dragPan.isEnabled()
-    // zoomed in, the camera is lower than a cruising jet: squeeze heights so every plane stays below it
-    const cameraM = 1.5 * map.getCanvas().clientHeight * mpp * Math.cos((map.getPitch() * Math.PI) / 180)
-    const lift = dragOn ? Math.min(40, Math.max(1, (120 * mpp) / 12192), Math.max(0.005, (0.3 * cameraM) / 12192)) : 1
-    note.textContent = lift > 1.05 ? `Height ×${Math.round(lift)}` : lift < 0.95 ? 'Heights compressed' : 'True height'
+    note.textContent = 'True height'
     for (let i = 0; i < ranked.length; i++) {
       const { p, d } = ranked[i]
       const mesh = dragOn && zoom >= 8 && d < 500 && detail.count < DETAIL_MAX ? detail : zoom >= 5 && d < 900 && mid.count < MID_MAX ? mid : low
@@ -172,8 +167,8 @@ export function createFleetView(map: MapLibreMap, getPlanes: () => FleetPlane[])
       const ground = zoom >= 9 && d < 900 ? (map.queryTerrainElevation([p.lon, p.lat]) ?? 0) : 0
       const trueGround = ground / (map.getTerrain()?.exaggeration ?? 1)
       const floorPx = 40075016 * Math.cos((p.lat * Math.PI) / 180) / (512 * 2 ** zoom)
-      const clearance = (sizePx(zoom, floorPx) * floorPx) / 9 // centre of the model to its wheels
-      const height = ground + clearance + Math.max(0, p.altFt * 0.3048 - trueGround) * lift
+      const clearance = Math.min(40, (sizePx(zoom, floorPx) * floorPx) / 9) // centre of the model to its wheels
+      const height = ground + clearance + Math.max(0, p.altFt * 0.3048 - trueGround)
       const here = modelMatrixInto(scratchHere, p.lon, p.lat, height, globe)
       // the flat projection stretches with latitude, the globe does not
       const stretch = globe ? Math.cos((c.lat * Math.PI) / 180) : Math.cos((p.lat * Math.PI) / 180)

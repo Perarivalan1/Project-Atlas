@@ -15,6 +15,7 @@ export function createReplay(container: HTMLElement, onTick: (t: number | null) 
   const bar = document.createElement('div')
   bar.style.cssText =
     'position:absolute;top:60px;left:50%;transform:translateX(-50%);z-index:7;display:flex;align-items:center;gap:8px;padding:5px 10px;border-radius:99px;background:rgba(8,12,20,.8);border:1px solid rgba(255,255,255,.1);color:#e2e8f0;font:600 11px "Inter",system-ui,sans-serif;white-space:nowrap'
+  if (window.matchMedia('(max-width: 600px)').matches) bar.style.top = 'max(160px, calc(env(safe-area-inset-top) + 152px))'
   const button = (text: string, fn: () => void) => {
     const b = document.createElement('button')
     b.type = 'button'
