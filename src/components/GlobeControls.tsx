@@ -47,7 +47,7 @@ export function GlobeControls(p: Props) {
       <Btn label={p.traffic === 'flights' ? 'Show India trains' : 'Show flights'} onClick={p.onToggleTraffic} active={p.traffic === 'trains'}>
         {p.traffic === 'flights' ? <TrainFront size={14} strokeWidth={1.7} /> : <Plane size={14} strokeWidth={1.7} />}
       </Btn>
-      <Btn label={p.relief ? 'Hide terrain colours' : 'Show terrain colours'} onClick={p.onToggleRelief} active={p.relief}>
+      <Btn label={p.relief ? 'Hide elevation colours' : 'Show elevation colours'} onClick={p.onToggleRelief} active={p.relief}>
         <Mountain size={14} strokeWidth={1.7} />
       </Btn>
       <Btn label={p.dayNight ? 'Hide night side' : 'Show live day and night'} onClick={p.onToggleDayNight} active={p.dayNight}>

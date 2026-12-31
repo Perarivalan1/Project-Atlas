@@ -268,7 +268,6 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
   const fly = { at: 0, zoom: 0, pitch: 0, bearing: 0, dLon: 0, dLat: 0, dip: 0 }
   let flat = false
   let last = 0
-  let terrain: ReturnType<MapLibreMap['getTerrain']> = null
   let tailKey = ''
   // attitude comes only from the live data: climb rate gives pitch, rate of turn gives bank
   const att = { pitch: 0, bank: 0, rate: 0, heading: 0, at: 0 }
@@ -286,7 +285,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
   /** Zoom at which the aircraft's height fills about a third of the screen, so higher really looks higher. */
   const lockZoom = (altM: number, lat: number) =>
     Math.max(9, Math.min(14.3, Math.log2((40075016 * Math.cos((lat * Math.PI) / 180) * map.getContainer().clientHeight * 0.35) / (512 * Math.max(300, altM)))))
-  const sharp = Math.min(window.devicePixelRatio || 1, window.matchMedia('(pointer: coarse)').matches ? 1.75 : 2)
+  const sharp = Math.min(window.devicePixelRatio || 1, 1.5)
   let look = 0 // how far you have turned your head from straight ahead
   let tilt = 72
   const origin = new THREE.Vector3()
@@ -599,8 +598,7 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
     views.style.top = mobile() ? 'max(110px, calc(env(safe-area-inset-top) + 102px))' : ''
     views.style.bottom = mobile() ? '' : '20px'
     // 3D terrain is the costliest thing to redraw while the camera moves every frame
-    terrain = map.getTerrain() ?? terrain
-    map.setTerrain(null)
+    map.setTerrain(null) // the globe turns it back on after this view closes
     // Keep HiDPI sharpness so the 3D aircraft model looks crisp and never blurry
     map.setPixelRatio(sharp)
     map.setMaxPitch(MAX_TILT)
@@ -618,7 +616,6 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
     mark(LEVELS.length)
     gestures(true)
     map.setPixelRatio(sharp)
-    if (terrain) map.setTerrain(terrain)
     map.setProjection({ type: 'globe' })
     map.setCenterClampedToGround(true)
     map.setMaxPitch(85)
@@ -729,7 +726,6 @@ export function createSkyView(map: MapLibreMap, getFrame: () => SkyFrame | null)
     map.setProjection(before?.projection ?? { type: 'globe' })
     map.setCenterClampedToGround(true)
     map.setMaxPitch(85)
-    if (terrain) map.setTerrain(terrain)
     map.setPixelRatio(before?.pixelRatio ?? sharp)
     before = undefined
   }

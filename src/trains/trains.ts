@@ -106,7 +106,6 @@ export function addTrains(map: MapLibreMap): () => void {
   let following = false
   let holding = false // the user's finger or mouse is down
   let settleUntil = 0
-  let terrain: ReturnType<MapLibreMap['getTerrain']> = null
   let marker: Marker | undefined
   let cardAt = 0
   const maxPitch = map.getMaxPitch()
@@ -349,7 +348,6 @@ export function addTrains(map: MapLibreMap): () => void {
     const padding = { top: 0, left: 0, right: narrow ? 0 : 350, bottom: narrow ? Math.round(host.clientHeight * 0.42) : 0 }
     settleUntil = performance.now() + 1900
     if (dim === '3d') {
-      terrain = map.getTerrain() ?? terrain
       map.setTerrain(null) // keeps the train on the rails instead of sinking into hills
       map.setMaxZoom(19)
       map.setMaxPitch(80)
@@ -371,15 +369,12 @@ export function addTrains(map: MapLibreMap): () => void {
   }
 
   function leave3d() {
+    const was3d = map.getMaxPitch() !== maxPitch
     hologram.hide()
     map.dragPan.enable()
     if (map.getZoom() > maxZoom) map.jumpTo({ zoom: maxZoom })
     map.setMaxZoom(maxZoom)
-    if (terrain) {
-      map.setTerrain(terrain)
-      terrain = null
-      map.easeTo({ pitch: 0, duration: 500 })
-    }
+    if (was3d) map.easeTo({ pitch: 0, duration: 500 })
     map.setMaxPitch(maxPitch)
   }
 

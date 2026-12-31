@@ -14,10 +14,12 @@ export interface GlobeView {
 }
 
 const ROTATE_DEG_PER_SEC = 4
-const TERRAIN_EXAGGERATION = 1.5
+const TERRAIN_EXAGGERATION = 1 // true to life
 const NIGHT_REFRESH_MS = 60_000 // the edge of night moves a quarter of a degree a minute
-// below this zoom the relief cannot be seen, but 3D terrain still costs a second render pass
-const TERRAIN_MIN_ZOOM = 5
+// 3D terrain only where it helps: further out it cannot be seen, and closer in the coarse height
+// data bends runways and roads and costs many frames
+const TERRAIN_MIN_ZOOM = 6
+const TERRAIN_MAX_ZOOM = 11.5
 // the idle spin moves under a pixel per frame at this rate, at half the cost of 60 fps
 const SPIN_FRAME_MS = 1000 / 30 - 2
 
@@ -42,7 +44,7 @@ export function useGlobe() {
   const [worldMode, setWorldModeState] = useState<'globe' | 'map'>('globe')
 
   const [dayNight, setDayNight] = useState(true)
-  const [relief, setRelief] = useState(true)
+  const [relief, setRelief] = useState(false)
 
   const [view, setView] = useState<GlobeView>({
     lng: GLOBE_DEFAULTS.center[0],
@@ -101,7 +103,7 @@ export function useGlobe() {
     // 3D terrain only when close enough to see it. A locked 3D view manages terrain itself.
     const syncTerrain = () => {
       if (disposed || map.getLayer('atlas-hologram') || map.getLayer('atlas-train-hologram')) return
-      const want = map.getZoom() >= TERRAIN_MIN_ZOOM
+      const want = map.getZoom() >= TERRAIN_MIN_ZOOM && map.getZoom() < TERRAIN_MAX_ZOOM
       if (want === Boolean(map.getTerrain())) return
       try {
         map.setTerrain(want ? { source: TERRAIN_SOURCE, exaggeration: TERRAIN_EXAGGERATION } : null)

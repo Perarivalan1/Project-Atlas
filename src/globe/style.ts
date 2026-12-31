@@ -1,5 +1,5 @@
-// The semi-realistic globe: satellite imagery, tinted by elevation and ocean depth from far away,
-// shaded relief, a thin atmosphere and the live night side. Traffic layers are added on top.
+// The globe: satellite imagery as it is, light relief shading from far away, a thin atmosphere and
+// the live night side. Elevation colours are optional. Traffic layers are added on top.
 import type { RasterLayerSpecification, SkySpecification, StyleSpecification } from 'maplibre-gl'
 import { NIGHT_CORNERS } from './night'
 
@@ -70,13 +70,14 @@ export function globeStyle(night: string): StyleSpecification {
         id: 'imagery',
         type: 'raster',
         source: 'imagery',
-        paint: { 'raster-fade-duration': 180, 'raster-saturation': -0.06, 'raster-contrast': 0.12 },
+        paint: { 'raster-fade-duration': 180 }, // no colour grading: the photographs look most real untouched
       },
       {
         id: RELIEF_LAYER,
         type: 'color-relief',
         source: 'relief',
         maxzoom: 10,
+        layout: { visibility: 'none' },
         paint: {
           'color-relief-color': [
             'interpolate', ['linear'], ['elevation'],
@@ -101,8 +102,9 @@ export function globeStyle(night: string): StyleSpecification {
         id: 'globe-hillshade',
         type: 'hillshade',
         source: 'relief',
+        maxzoom: 9, // the photographs carry their own shadows close up, and shading costs frames
         paint: {
-          'hillshade-exaggeration': ['interpolate', ['linear'], ['zoom'], 1, 0.55, 8, 0.4, 14, 0.25],
+          'hillshade-exaggeration': ['interpolate', ['linear'], ['zoom'], 1, 0.3, 5, 0.22, 9, 0],
           'hillshade-shadow-color': '#071020',
           'hillshade-highlight-color': '#fff3dc',
           'hillshade-accent-color': '#1c3048',
