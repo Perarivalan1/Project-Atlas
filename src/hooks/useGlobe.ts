@@ -14,6 +14,10 @@ export interface GlobeView {
 
 const ROTATE_DEG_PER_SEC = 4
 const TERRAIN_EXAGGERATION = 1.8
+// below this zoom the relief cannot be seen, but 3D terrain still costs a second render pass
+const TERRAIN_MIN_ZOOM = 5
+// the idle spin moves under a pixel per frame at this rate, at half the cost of 60 fps
+const SPIN_FRAME_MS = 1000 / 30 - 2
 
 /** Owns the MapLibre globe instance, terrain, auto-rotation and view state. */
 export function useGlobe() {
@@ -25,6 +29,7 @@ export function useGlobe() {
   const viewRef = useRef({
     lng: GLOBE_DEFAULTS.center[0],
     lat: GLOBE_DEFAULTS.center[1],
+    zoom: GLOBE_DEFAULTS.zoom,
   })
 
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -68,6 +73,8 @@ export function useGlobe() {
     let last = performance.now()
 
     setWorkerUrl(maplibreWorker)
+    // download the flight layer alongside the first map tiles instead of after them
+    void import('../flights/flights').catch(() => undefined) // the layer effect reports a failure
 
     const map = new maplibregl.Map({
       container: containerRef.current,
@@ -86,19 +93,24 @@ export function useGlobe() {
 
     mapRef.current = map
 
-    // Enable terrain after the style loads; flights or trains are mounted by the effect below.
+    // 3D terrain only when close enough to see it. A locked 3D view manages terrain itself.
+    const syncTerrain = () => {
+      if (disposed || map.getLayer('atlas-hologram') || map.getLayer('atlas-train-hologram')) return
+      const want = map.getZoom() >= TERRAIN_MIN_ZOOM
+      if (want === Boolean(map.getTerrain())) return
+      try {
+        map.setTerrain(want ? { source: 'terrain', exaggeration: TERRAIN_EXAGGERATION } : null)
+      } catch (err) {
+        console.error('[ATLAS] Terrain change failed:', err)
+      }
+    }
+    map.on('moveend', syncTerrain)
+
+    // Flights or trains are mounted by the effect below, once the map has loaded.
     map.on('load', () => {
       if (disposed) return
 
-      try {
-        map.setTerrain({
-          source: 'terrain',
-          exaggeration: TERRAIN_EXAGGERATION,
-        })
-      } catch (err) {
-        console.error('[ATLAS] Terrain initialization failed:', err)
-      }
-
+      syncTerrain()
       setMapLoaded(true)
     })
 
@@ -138,6 +150,7 @@ export function useGlobe() {
       // the starfield reads this ref directly, so it stays smooth
       viewRef.current.lng = center.lng
       viewRef.current.lat = center.lat
+      viewRef.current.zoom = map.getZoom()
 
       viewTimer ??= window.setTimeout(publishView, 200)
     })
@@ -153,6 +166,8 @@ export function useGlobe() {
     const tick = (now: number) => {
       if (disposed) return
 
+      raf = requestAnimationFrame(tick)
+      if (now - last < SPIN_FRAME_MS) return
       const dt = Math.min((now - last) / 1000, 0.1) // no jump after a hidden tab
       last = now
 
@@ -168,8 +183,6 @@ export function useGlobe() {
         // tagged so that data loaders can tell the idle spin from the user moving the map
         map.jumpTo({ center: [center.lng + ROTATE_DEG_PER_SEC * dt, center.lat] }, { atlasRotate: true })
       }
-
-      raf = requestAnimationFrame(tick)
     }
 
     raf = requestAnimationFrame(tick)

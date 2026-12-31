@@ -19,5 +19,20 @@ export default defineConfig(({ mode }) => {
     // MapLibre locates its web worker relative to its own file. Pre-bundling
     // moves that file and breaks the path ("Worker failed to load").
     optimizeDeps: { exclude: ['maplibre-gl'] },
+    build: {
+      // libraries in their own files stay cached in the browser when only the app code changes
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              { name: 'maplibre', test: /node_modules[\\/]maplibre-gl/ },
+              { name: 'three', test: /node_modules[\\/]three/ },
+              { name: 'react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
+            ],
+          },
+        },
+      },
+      chunkSizeWarningLimit: 1100, // MapLibre on its own is about 1 MB
+    },
   }
 })

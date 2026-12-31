@@ -1446,10 +1446,11 @@ export function addLiveFlights(map: MapLibreMap, onStatus?: (s: FlightStatus) =>
     refreshUi()
   }, 1000)
 
+  // side by side: the first positions should not wait for the status request
   void loadStatus().then(() => {
-    if (!stopped && canFetch()) void fetchWorld()
-    refreshUi()
+    if (!stopped) refreshUi()
   })
+  if (canFetch()) void fetchWorld()
   showPad()
   refreshUi()
   loop()

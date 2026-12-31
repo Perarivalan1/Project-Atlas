@@ -21,7 +21,7 @@ export default function App() {
   // Hold the launch screen briefly so it does not just flash
   useEffect(() => {
     const start = Date.now()
-    const MIN_MS = 600
+    const MIN_MS = 250
     const tick = window.setInterval(() => {
       const elapsed = Date.now() - start
       const pct = Math.min(100, (elapsed / MIN_MS) * 100)
@@ -36,8 +36,8 @@ export default function App() {
 
   useEffect(() => {
     if (g.status === 'ready' && minWaitDone) {
-      const fade = window.setTimeout(() => setLoaderFading(true), 120)
-      const done = window.setTimeout(() => setLoaderGone(true), 820)
+      const fade = window.setTimeout(() => setLoaderFading(true), 40)
+      const done = window.setTimeout(() => setLoaderGone(true), 440)
       return () => {
         window.clearTimeout(fade)
         window.clearTimeout(done)
@@ -107,7 +107,7 @@ export default function App() {
 
       {!loaderGone && (
         <div
-          className={`fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#05070c] transition-opacity duration-700 ease-out ${
+          className={`fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#05070c] transition-opacity duration-[400ms] ease-out ${
             loaderFading ? 'pointer-events-none opacity-0' : 'opacity-100'
           }`}
         >

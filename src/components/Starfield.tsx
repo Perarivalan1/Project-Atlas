@@ -3,6 +3,7 @@ import { useEffect, useRef, type RefObject } from 'react'
 export interface StarfieldViewRef {
   lng: number
   lat: number
+  zoom: number
 }
 
 interface Props {
@@ -254,7 +255,7 @@ export function Starfield({ viewRef }: Props) {
     }
 
     const resize = () => {
-      dpr = Math.min(window.devicePixelRatio || 1, 2)
+      dpr = Math.min(window.devicePixelRatio || 1, 1.5) // soft dots: more pixels only cost more
       width = Math.max(1, window.innerWidth)
       height = Math.max(1, window.innerHeight)
       canvas.width = Math.round(width * dpr)
@@ -274,8 +275,14 @@ export function Starfield({ viewRef }: Props) {
     }
 
     let drawn = 0
+    // Zoomed in, the map covers every pixel of this canvas, so there is nothing to redraw.
+    const covered = () => {
+      const { zoom, lat } = viewRef.current
+      const globeRadius = (512 * 2 ** zoom) / (2 * Math.PI) / Math.cos((Math.min(80, Math.abs(lat)) * Math.PI) / 180)
+      return globeRadius > 0.75 * Math.hypot(width, height) // 1.5 × half the diagonal
+    }
     const loop = (now: number) => {
-      if (now - drawn >= 32) {
+      if (now - drawn >= 32 && !covered()) {
         drawn = now // about 30 fps is enough for twinkling
         drawFrame(now * 0.001, true)
       }

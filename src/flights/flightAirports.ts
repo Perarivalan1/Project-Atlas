@@ -300,6 +300,8 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
   }
   let airports: Airport[] = []
   let byIcao = new Map<string, Airport>()
+  let grid = new Map<number, Airport[]>() // 1-degree cells, so nearest() looks at a handful of airports
+  const cellKey = (latCell: number, lonCell: number) => latCell * 360 + ((lonCell % 360) + 360) % 360
   let runways: AirportFile['runways'] = {}
   let busyPrev = new Map<string, number>()
   let busyPending: Map<string, number> | undefined
@@ -696,6 +698,14 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
     // Larger airports first.
     airports.sort((a, b) => a.rank - b.rank)
 
+    grid = new Map()
+    for (const a of airports) {
+      const key = cellKey(Math.floor(a.lat), Math.floor(a.lon))
+      const cell = grid.get(key)
+      if (cell) cell.push(a)
+      else grid.set(key, [a])
+    }
+
     runways = file.runways ?? {}
 
     if (styleReady() && map.getSource(SOURCE)) {
@@ -807,22 +817,18 @@ export function mountAirports(map: MapLibreMap): AirportLayer {
       maxNm / (60 * cosLat),
     )
 
-    for (const airport of airports) {
-      if (Math.abs(airport.lat - lat) > latDelta) {
-        continue
-      }
-
-      if (
-        longitudeDifference(airport.lon, lon) > lonDelta
-      ) {
-        continue
-      }
-
-      const distance = distanceNm(here, airport)
-
-      if (distance <= bestDistance) {
-        best = airport
-        bestDistance = distance
+    const lonFrom = Math.floor(lon - lonDelta)
+    const lonTo = Math.min(Math.floor(lon + lonDelta), lonFrom + 359) // never the same cell twice
+    for (let y = Math.floor(lat - latDelta); y <= Math.floor(lat + latDelta); y++) {
+      for (let x = lonFrom; x <= lonTo; x++) {
+        for (const airport of grid.get(cellKey(y, x)) ?? []) {
+          if (Math.abs(airport.lat - lat) > latDelta || longitudeDifference(airport.lon, lon) > lonDelta) continue
+          const distance = distanceNm(here, airport)
+          if (distance <= bestDistance) {
+            best = airport
+            bestDistance = distance
+          }
+        }
       }
     }
 

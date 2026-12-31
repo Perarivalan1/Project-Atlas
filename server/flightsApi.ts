@@ -12,7 +12,7 @@
 // de-duplicates simultaneous requests, remembers positions to build tracks, and backs off on errors.
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin } from 'vite'
-import { gunzipSync } from 'node:zlib'
+import { gunzipSync, gzip } from 'node:zlib'
 
 export interface FlightsConfig {
   adsbLolUrl: string
@@ -1057,7 +1057,15 @@ export function createFlightsHandler(cfg: FlightsConfig) {
     res.setHeader('content-type', 'application/json; charset=utf-8')
     res.setHeader('cache-control', 'no-store')
     for (const [k, v] of Object.entries(headers)) res.setHeader(k, v)
-    res.end(JSON.stringify(body))
+    const text = JSON.stringify(body)
+    // position lists are large and very repetitive: compress them for browsers that accept it
+    if (text.length < 1400 || !/\bgzip\b/.test(String(res.req?.headers['accept-encoding'] ?? ''))) return void res.end(text)
+    res.setHeader('vary', 'accept-encoding')
+    gzip(text, { level: 5 }, (err, packed) => {
+      if (err) return void res.end(text)
+      res.setHeader('content-encoding', 'gzip')
+      res.end(packed)
+    })
   }
 
   function sendError(res: ServerResponse, info: ErrorInfo) {

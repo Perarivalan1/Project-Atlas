@@ -3,6 +3,7 @@
 // 9 units long, nose towards -Z, +Y up), and builds merged vertex-coloured geometries for instancing.
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
 const MODEL_BASE = `${import.meta.env.BASE_URL}models/`
@@ -67,14 +68,27 @@ const missingModels = new Set<string>()
 let cachedParts: Promise<RawPart[]> | undefined
 let cachedFleet: Promise<FleetGeometries> | undefined
 
+/** Compressed models store small integers; transforming those in place would clip them, so widen to floats. */
+function toFloats(geo: THREE.BufferGeometry) {
+  for (const [name, a] of Object.entries(geo.attributes)) {
+    if (a.array instanceof Float32Array && !(a as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute) continue
+    const out = new Float32Array(a.count * a.itemSize)
+    for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) out[i * a.itemSize + k] = a.getComponent(i, k)
+    geo.setAttribute(name, new THREE.BufferAttribute(out, a.itemSize))
+  }
+}
+
 /** Loads and normalises a GLB model once. Returns a template group that callers should clone. */
 function loadNormalizedGlb(url: string): Promise<THREE.Group> {
   const existing = modelCache.get(url)
   if (existing) return existing
-  const loader = new GLTFLoader()
+  const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder) // a320.glb is meshopt-compressed
   const promise = loader.loadAsync(url).then((gltf) => {
     const raw = gltf.scene
     raw.updateMatrixWorld(true)
+    raw.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) toFloats(obj.geometry)
+    })
 
     const box = new THREE.Box3().setFromObject(raw)
     const size = new THREE.Vector3()
