@@ -3,7 +3,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import * as maplibregl from 'maplibre-gl'
 import { setWorkerUrl } from 'maplibre-gl'
 import maplibreWorker from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
-import { GLOBE_DEFAULTS, GLOBE_STYLE } from '../config/mapConfig'
+import { nightImage, NIGHT_CORNERS } from './night'
+import { GLOBE_DEFAULTS, globeStyle, NIGHT_LAYER, NIGHT_SOURCE, RELIEF_LAYER, TERRAIN_SOURCE } from './style'
 
 export interface GlobeView {
   lng: number
@@ -13,7 +14,8 @@ export interface GlobeView {
 }
 
 const ROTATE_DEG_PER_SEC = 4
-const TERRAIN_EXAGGERATION = 1.8
+const TERRAIN_EXAGGERATION = 1.5
+const NIGHT_REFRESH_MS = 60_000 // the edge of night moves a quarter of a degree a minute
 // below this zoom the relief cannot be seen, but 3D terrain still costs a second render pass
 const TERRAIN_MIN_ZOOM = 5
 // the idle spin moves under a pixel per frame at this rate, at half the cost of 60 fps
@@ -38,6 +40,9 @@ export function useGlobe() {
   const [traffic, setTraffic] = useState<'flights' | 'trains'>('flights')
   const [mapLoaded, setMapLoaded] = useState(false)
   const [worldMode, setWorldModeState] = useState<'globe' | 'map'>('globe')
+
+  const [dayNight, setDayNight] = useState(true)
+  const [relief, setRelief] = useState(true)
 
   const [view, setView] = useState<GlobeView>({
     lng: GLOBE_DEFAULTS.center[0],
@@ -79,7 +84,7 @@ export function useGlobe() {
     const map = new maplibregl.Map({
       container: containerRef.current,
       pixelRatio: Math.min(window.devicePixelRatio || 1, 1.75), // crisp globe rendering without overtaxing 3x phones
-      style: GLOBE_STYLE,
+      style: globeStyle(nightImage(Date.now())),
       center: GLOBE_DEFAULTS.center,
       zoom: GLOBE_DEFAULTS.zoom,
       minZoom: GLOBE_DEFAULTS.minZoom,
@@ -99,7 +104,7 @@ export function useGlobe() {
       const want = map.getZoom() >= TERRAIN_MIN_ZOOM
       if (want === Boolean(map.getTerrain())) return
       try {
-        map.setTerrain(want ? { source: 'terrain', exaggeration: TERRAIN_EXAGGERATION } : null)
+        map.setTerrain(want ? { source: TERRAIN_SOURCE, exaggeration: TERRAIN_EXAGGERATION } : null)
       } catch (err) {
         console.error('[ATLAS] Terrain change failed:', err)
       }
@@ -199,6 +204,25 @@ export function useGlobe() {
     }
   }, [setRotating])
 
+  // Layer switches, and the night side following the clock
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !mapLoaded) return
+    map.setLayoutProperty(RELIEF_LAYER, 'visibility', relief ? 'visible' : 'none')
+    map.setLayoutProperty(NIGHT_LAYER, 'visibility', dayNight ? 'visible' : 'none')
+    if (!dayNight) return
+    const refresh = () => {
+      if (!document.hidden) map.getSource<maplibregl.ImageSource>(NIGHT_SOURCE)?.updateImage({ url: nightImage(Date.now()), coordinates: NIGHT_CORNERS })
+    }
+    refresh()
+    const timer = window.setInterval(refresh, NIGHT_REFRESH_MS)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [dayNight, relief, mapLoaded])
+
   // Only one kind of traffic is on the map at a time. Declared after the map effect, so on unmount
   // the map is already removed (both cleanups allow for that).
   useEffect(() => {
@@ -247,5 +271,9 @@ export function useGlobe() {
     home,
     traffic,
     setTraffic,
+    dayNight,
+    setDayNight,
+    relief,
+    setRelief,
   }
 }

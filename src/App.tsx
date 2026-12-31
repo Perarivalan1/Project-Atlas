@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { GlobeControls } from './components/GlobeControls'
 import { Starfield } from './components/Starfield'
-import { useGlobe } from './hooks/useGlobe'
+import { useGlobe } from './globe/useGlobe'
 
 function fmtCoord(v: number, pos: string, neg: string) {
   return `${Math.abs(v).toFixed(2)}° ${v >= 0 ? pos : neg}`
@@ -100,6 +100,10 @@ export default function App() {
       <GlobeControls
         rotating={g.rotating}
         onHome={g.home}
+        dayNight={g.dayNight}
+        onToggleDayNight={() => g.setDayNight(!g.dayNight)}
+        relief={g.relief}
+        onToggleRelief={() => g.setRelief(!g.relief)}
         onToggleRotate={() => g.setRotating(!g.rotating)}
         traffic={g.traffic}
         onToggleTraffic={() => g.setTraffic(g.traffic === 'flights' ? 'trains' : 'flights')}

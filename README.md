@@ -10,7 +10,7 @@ npm run dev
 Open the printed URL (usually http://localhost:5173). Needs an internet connection for imagery tiles.
 
 ## Configuration
-- `src/config/mapConfig.ts` holds the globe style and default view.
+- `src/globe/` holds the globe: `style.ts` (imagery, terrain colours, relief, atmosphere, default view), `night.ts` and `sun.ts` (live day and night), `useGlobe.ts` (the map itself).
 - Imagery defaults to Esri World Imagery (no key, attribution required). Override with `VITE_IMAGERY_URL` in a `.env` file (any XYZ raster tile URL).
 
 ## Live cameras
